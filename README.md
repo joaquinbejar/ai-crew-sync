@@ -589,6 +589,9 @@ tool"). What was verified with `agy` 1.4.3:
 - **Stop.** It keeps the loop going to answer a waiting question.
 
 Antigravity has no background hooks, so an idle conversation is not woken.
+A community pattern for it, outside the binary and not verified by this
+project, is documented with its limits in
+[docs/adapters/antigravity-wake.md](docs/adapters/antigravity-wake.md).
 
 **Project defaults with a global install.** A plugin installed with
 `agy plugin install` starts the proxy in the plugin's directory, not in your
