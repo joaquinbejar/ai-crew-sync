@@ -732,12 +732,24 @@ async fn main() -> anyhow::Result<()> {
 
     // The stdio proxy owns stdout for MCP framing; its logs go to stderr.
     // Everything else keeps logging to stdout as before.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "ai_crew_sync=info,tower_http=info,warn".into());
-    if matches!(
+    let stdio = matches!(
         cli.command,
         Command::Mcp(_) | Command::Context(ContextCmd::CodexWake { .. })
-    ) {
+    );
+    // The proxy reports every failed request to the bus itself, in the
+    // bus's words. rmcp's transport logs the same failure again at WARN and
+    // ERROR (an unparsed refusal body, a worker quitting), which made an
+    // expected refusal such as an expired credential on resume look like a
+    // crash in the MCP server log (#267). RUST_LOG still shows them.
+    let default_filter = if stdio {
+        "ai_crew_sync=info,tower_http=info,rmcp::transport::worker=off,\
+         rmcp::transport::common::reqwest::streamable_http_client=error,warn"
+    } else {
+        "ai_crew_sync=info,tower_http=info,warn"
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| default_filter.into());
+    if stdio {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
