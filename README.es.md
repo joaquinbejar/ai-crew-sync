@@ -611,7 +611,8 @@ Dale a Antigravity su propio agente, como a cualquier otra herramienta (ver
 
 Antigravity no tiene hooks en segundo plano, así que una conversación
 inactiva no se despierta.
-Un patrón de ayudante local para ello, y sus límites, están en
+Un patrón de la comunidad para ello, fuera del binario y no verificado por
+este proyecto, está documentado con sus límites en
 [docs/adapters/antigravity-wake.md](docs/adapters/antigravity-wake.md) (en inglés).
 
 **Valores del proyecto con una instalación global.** Un plugin instalado con
