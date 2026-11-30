@@ -157,7 +157,12 @@ jobs:
   hooks:
     name: plugin hook tests
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Hook tests
         run: make hooks-check
