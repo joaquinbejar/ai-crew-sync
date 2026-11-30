@@ -925,7 +925,12 @@ emitir credenciales se queda simplemente con la conexión por etiqueta.
 
 Cuando la credencial guardada ya no sirve al reconectar —caducada, revocada,
 o rotada por algo de lo que esta ventana nunca supo—, el proxy vuelve a
-registrar la misma etiqueta con el token del agente. Sigue decidiendo el bus:
+registrar la misma etiqueta con el token del agente. Caducada es el caso
+habitual cuando la ventana estuvo fuera más tiempo del que vive su credencial
+(24 horas por defecto): el log del servidor MCP lo muestra como una sola línea
+INFO que dice que el proxy vuelve a registrarse, no como una conexión fallida
+(`RUST_LOG=rmcp=debug` devuelve las líneas propias del transporte sobre el
+401). Sigue decidiendo el bus:
 una etiqueta que sigue viva con un secreto que esta ventana no tiene se
 rechaza, y el rechazo dice cómo cerrarla (`revoke_session` con su etiqueta,
 desde otra ventana o con `ai-crew-sync client call`). `resume_session`

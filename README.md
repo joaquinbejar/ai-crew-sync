@@ -895,7 +895,11 @@ credentials simply keeps the label-only connection.
 
 When the stored credential no longer works on reconnect — expired, revoked,
 or rotated by something this window never heard from — the proxy registers
-the same label again with the agent token. The bus still decides: a label
+the same label again with the agent token. Expired is the usual case after a
+window was away longer than its credential lives (24 hours by default): the
+MCP server log shows it as one INFO line saying the proxy registers again, not
+as a failed connection (`RUST_LOG=rmcp=debug` brings back the transport's own
+lines about the 401). The bus still decides: a label
 that is still live under a secret this window does not hold is refused, and
 the refusal says how to close it (`revoke_session` with its label, from
 another window or `ai-crew-sync client call`). `resume_session` called

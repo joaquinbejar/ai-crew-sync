@@ -707,34 +707,18 @@ async fn connect_remote(
         .serve(transport)
         .await
         .map_err(|e| {
-            // `session_status` and every refusal while disconnected show
-            // this text to the model: the bus's words when it refused, one
-            // sentence when it could not be reached, the URL and the OS
-            // error only in the log.
-            tracing::warn!(error = %e, url, "could not open a connection to the bus");
-            let lost = || "the connection failed before an answer came back".to_owned();
-            let (why, rejected) = match &e {
-                ClientInitializeError::JsonRpcError(data) => (data.message.to_string(), false),
-                ClientInitializeError::TransportError { error, .. } => {
-                    let rejected = matches!(
-                        http_error_in(&*error.error),
-                        Some(StreamableHttpError::AuthRequired(_))
-                    );
-                    let why = match refusal_in(&*error.error) {
-                        Some(r) => r.text(),
-                        None if rejected => "the bus rejected the credential".to_owned(),
-                        None => lost(),
-                    };
-                    (why, rejected)
-                }
-                _ => (lost(), false),
-            };
-            let text = format!("could not connect to the bus: {why}");
-            if rejected {
-                anyhow::Error::new(Verdict::Unauthorized).context(text)
+            let err = connect_failure(&e);
+            // An expired stored credential is the expected first step of a
+            // resume after a long absence: the caller registers again with
+            // the agent token and says so at INFO. Logging it here as a
+            // failed connection made a window that recovers look broken
+            // (#267).
+            if credential_expired(&err) {
+                tracing::debug!(error = %e, url, "the stored session credential has expired");
             } else {
-                anyhow::anyhow!(text)
+                tracing::warn!(error = %e, url, "could not open a connection to the bus");
             }
+            err
         })?;
     // The handshake now carries the bus's real version (a 0.7.0-or-older
     // server identifies as `rmcp`, which says nothing). Skew is reported as
@@ -760,6 +744,36 @@ async fn connect_remote(
         }
     }
     Ok(remote)
+}
+
+/// What a failed handshake means, in the words `session_status` and every
+/// refusal while disconnected show the model: the bus's words when it
+/// refused, one sentence when it could not be reached, the URL and the OS
+/// error only in the log.
+fn connect_failure(e: &ClientInitializeError) -> anyhow::Error {
+    let lost = || "the connection failed before an answer came back".to_owned();
+    let (why, rejected) = match e {
+        ClientInitializeError::JsonRpcError(data) => (data.message.to_string(), false),
+        ClientInitializeError::TransportError { error, .. } => {
+            let rejected = matches!(
+                http_error_in(&*error.error),
+                Some(StreamableHttpError::AuthRequired(_))
+            );
+            let why = match refusal_in(&*error.error) {
+                Some(r) => r.text(),
+                None if rejected => "the bus rejected the credential".to_owned(),
+                None => lost(),
+            };
+            (why, rejected)
+        }
+        _ => (lost(), false),
+    };
+    let text = format!("could not connect to the bus: {why}");
+    if rejected {
+        anyhow::Error::new(Verdict::Unauthorized).context(text)
+    } else {
+        anyhow::anyhow!(text)
+    }
 }
 
 /// The bus refused this window's bearer. Only the transport can say so: a
@@ -899,8 +913,20 @@ impl Refusal {
 /// any status, or a bare 4xx. A bare 5xx may come from a gateway that timed
 /// out waiting for a call that did run, so it stays a lost connection.
 fn refusal_in(root: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
-    let StreamableHttpError::UnexpectedServerResponse(msg) = http_error_in(root)? else {
-        return None;
+    let msg = match http_error_in(root)? {
+        StreamableHttpError::UnexpectedServerResponse(msg) => msg,
+        // From rmcp 3.8 on a 429 comes back as its status and Retry-After
+        // alone: the client no longer reads the body, so the bus's own
+        // sentence never arrives (#269). A 429 is a throttle that ran
+        // nothing, whoever sent it, so the bus's wording is restored here
+        // with the wait the header carried.
+        StreamableHttpError::HttpStatus(h) if h.status == 429 => {
+            return Some(Refusal {
+                status: 429,
+                said: Some(throttled(h.retry_after.as_deref())),
+            });
+        }
+        _ => return None,
     };
     let rest = msg.strip_prefix("HTTP ")?;
     let (head, body) = rest.split_once(": ").unwrap_or((rest, ""));
@@ -909,6 +935,20 @@ fn refusal_in(root: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
         .ok()
         .and_then(|v| v.get("error")?.as_str().map(str::to_owned));
     (said.is_some() || (400..500).contains(&status)).then_some(Refusal { status, said })
+}
+
+/// The bus's rate limit refusal, rebuilt from a bodiless 429: the same
+/// words its middleware writes, with the wait from `Retry-After`.
+fn throttled(retry_after: Option<&str>) -> String {
+    let wait = match retry_after.map(str::trim) {
+        Some(secs) if secs.parse::<u64>().is_ok() => format!("; retry in {secs}s"),
+        Some(when) if !when.is_empty() => format!("; retry after {when}"),
+        _ => String::new(),
+    };
+    format!(
+        "rate limit exceeded{wait}. If you are polling, use wait_for_updates (it blocks \
+         until something happens) instead of calling in a loop."
+    )
 }
 
 fn refusal(e: &ServiceError) -> Option<Refusal> {
@@ -1222,9 +1262,10 @@ async fn establish(
             // again with the agent token, and the label — with everything
             // filed under it — is unchanged.
             Err(e) if credential_expired(&e) => {
-                tracing::warn!(
-                    "this window's stored session credential had expired; registering \
-                     session '{session}' again with the agent token"
+                tracing::info!(
+                    "this window's stored session credential had expired (it was away \
+                     longer than the credential lives); registering session '{session}' \
+                     again with the agent token, as expected after a long absence"
                 );
                 register_new(&remote, session).await?
             }
@@ -3259,6 +3300,75 @@ mod unauthorized_tests {
             None
         );
         assert_eq!(refusal(&ServiceError::TransportClosed), None);
+    }
+
+    #[test]
+    fn a_bodiless_429_still_reads_as_the_bus_throttling() {
+        // rmcp 3.8+ hands back a 429 without its body (#269).
+        let throttle = |retry: Option<&str>| {
+            transport(StreamableHttpError::HttpStatus(
+                rmcp::transport::streamable_http_client::HttpStatusError::new(
+                    429,
+                    retry.map(str::to_owned),
+                ),
+            ))
+        };
+        let e = throttle(Some("17"));
+        let r = refusal(&e).expect("a 429 ran nothing");
+        assert_eq!(r.status, 429);
+        let text = remote_error_text(&e);
+        assert!(text.contains("rate limit exceeded; retry in 17s"), "{text}");
+        assert!(!text.contains("HTTP 429"), "{text}");
+        assert!(!unauthorized(&e));
+        let text = remote_error_text(&throttle(None));
+        assert!(text.contains("rate limit exceeded."), "{text}");
+        // A bodiless 5xx may still be a gateway that gave up on a call
+        // that ran: a lost connection, as before.
+        let e = transport(StreamableHttpError::HttpStatus(
+            rmcp::transport::streamable_http_client::HttpStatusError::new(503, None),
+        ));
+        assert_eq!(refusal(&e), None);
+    }
+
+    fn at_connect(e: StreamableHttpError<reqwest::Error>) -> ClientInitializeError {
+        ClientInitializeError::TransportError {
+            error: DynamicTransportError::new::<
+                StreamableHttpClientTransport<reqwest::Client>,
+                RoleClient,
+            >(e),
+            context: "send initialize request".into(),
+        }
+    }
+
+    #[test]
+    fn an_expired_credential_at_connect_is_recognised_as_expired() {
+        // The bus's answer to a resume after the credential's lifetime
+        // (#267): the caller must see "expired" so it registers again and
+        // logs that at INFO, not a failed connection.
+        let e = at_connect(StreamableHttpError::UnexpectedServerResponse(
+            r#"HTTP 401 Unauthorized: {"error":"this session credential has expired. Register a new session with register_session using your agent token; your session label, and everything filed under it, is unchanged."}"#
+                .into(),
+        ));
+        let err = connect_failure(&e);
+        assert!(credential_expired(&err), "{err:#}");
+        assert_eq!(verdict_of(&err), None, "expired is not revoked");
+        assert!(
+            format!("{err:#}").starts_with("could not connect to the bus: the bus refused it"),
+            "{err:#}"
+        );
+        // Any other refusal at connect is still a failure to connect.
+        let err = connect_failure(&at_connect(StreamableHttpError::UnexpectedServerResponse(
+            r#"HTTP 401 Unauthorized: {"error":"invalid or revoked token"}"#.into(),
+        )));
+        assert!(!credential_expired(&err), "{err:#}");
+        let err = connect_failure(&at_connect(StreamableHttpError::HttpStatus(
+            rmcp::transport::streamable_http_client::HttpStatusError::new(429, Some("5".into())),
+        )));
+        assert!(!credential_expired(&err));
+        assert!(
+            format!("{err:#}").contains("rate limit exceeded; retry in 5s"),
+            "{err:#}"
+        );
     }
 
     #[test]
