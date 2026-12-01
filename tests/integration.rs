@@ -18854,6 +18854,55 @@ async fn an_inherited_claude_session_id_never_takes_over_the_parent() {
     h.shutdown().await;
 }
 
+/// A host bounds `server/discover` (Claude Code: 3 s) and, past the bound,
+/// falls back to `initialize`, while the proxy has already taken the
+/// 2026-07-28 lifecycle: every later request then lacks the `_meta` it
+/// requires and the tool list fails. A bus slower than the bound must not
+/// hold the answer back. Needs no database: the "bus" here accepts the
+/// connection and never answers.
+#[tokio::test]
+async fn discover_answers_within_the_host_bound_while_the_bus_is_slow() {
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    let dir = proxy_config_dir(&base, &[("acme", "acme", "joaquin", "acs_silent")]);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+
+    // Claude Code always sets the variable, which defers the connect from
+    // the proxy's start to the client's first request: `server/discover`.
+    let started = Instant::now();
+    let client = tokio::time::timeout(
+        Duration::from_secs(3),
+        connect_modern_as(
+            client_named("claude-code"),
+            proxy_transport(
+                &dir,
+                &repo,
+                &[],
+                &[("CLAUDE_CODE_SESSION_ID", "cc-slow-bus")],
+            ),
+        ),
+    )
+    .await
+    .expect("server/discover waited for the bus past the host's bound");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    let _ = client.cancel().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A client that advertises `roots` and lists the given directories, the
 /// way Antigravity answers `roots/list`.
 #[derive(Clone)]
