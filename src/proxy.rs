@@ -106,6 +106,12 @@ const ADOPT_ATTEMPTS: u32 = 3;
 /// How long a request waits for the project an MCP root may name, and how
 /// long the client gets to answer `roots/list`.
 const ROOTS_WAIT: Duration = Duration::from_secs(5);
+/// How long `server/discover` waits for the bus before it answers anyway:
+/// inside the bound a host gives the probe (Claude Code: 3 s).
+const DISCOVER_WAIT: Duration = Duration::from_secs(2);
+/// What the instructions say while `server/discover` has answered before the
+/// connect finished.
+const CONNECTING_REASON: &str = "connecting to the team bus";
 
 pub const CONFIGURE_TOOL: &str = "configure_session";
 pub const STATUS_TOOL: &str = "session_status";
@@ -2535,6 +2541,13 @@ impl Proxy {
                     lines.push(remote.clone());
                 }
             }
+            None if st.disconnected_reason.as_deref() == Some(CONNECTING_REASON) => {
+                lines.push(format!(
+                    "[ai-crew-sync] Connecting to the team bus; it takes a few seconds. The bus \
+                     tools are in the tool list once it is done; {STATUS_TOOL} says which window \
+                     this is."
+                ));
+            }
             None => {
                 lines.push(format!(
                     "[ai-crew-sync] Not connected to the team bus: {}. Only {CONFIGURE_TOOL} and \
@@ -2997,7 +3010,31 @@ impl ServerHandler for Proxy {
         &self,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::DiscoverResult, ErrorData> {
-        self.admit(context.meta.client_info().as_ref()).await;
+        // A host gives `server/discover` a short bound (Claude Code: 3 s)
+        // and, past it, falls back to `initialize` while this side has
+        // already taken the 2026-07-28 lifecycle: every request after that
+        // lacks the `_meta` this side then requires, and the tool list
+        // fails. Connecting to a remote bus takes longer than that bound, so
+        // the connect runs on its own and the answer waits for it at most
+        // `DISCOVER_WAIT`. The requests that follow wait in `admit` for the
+        // connect to finish, as they always did.
+        let this = self.clone();
+        let client = context.meta.client_info();
+        let admission = tokio::spawn(async move { this.admit(client.as_ref()).await });
+        if tokio::time::timeout(DISCOVER_WAIT, admission)
+            .await
+            .is_err()
+        {
+            // The instructions this answer carries must not claim the bus is
+            // unreachable: say it is still connecting. A failed connect
+            // overwrites the reason with its own.
+            if let Ok(mut st) = self.state.try_write()
+                && st.connected.is_none()
+                && st.disconnected_reason.is_none()
+            {
+                st.disconnected_reason = Some(CONNECTING_REASON.to_owned());
+            }
+        }
         Ok(rmcp::model::DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
             self.get_info(),
