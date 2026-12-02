@@ -18899,6 +18899,14 @@ async fn discover_answers_within_the_host_bound_while_the_bus_is_slow() {
         "{:?}",
         started.elapsed()
     );
+    // The answer came before the connect did: its instructions must say the
+    // bus is still being reached, not that it is unreachable.
+    let said = client
+        .peer_info()
+        .and_then(|i| i.instructions.clone())
+        .unwrap_or_default();
+    assert!(said.contains("Connecting to the team bus"), "{said}");
+    assert!(!said.contains("Not connected"), "{said}");
     let _ = client.cancel().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
