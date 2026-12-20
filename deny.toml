@@ -7,6 +7,7 @@ ignore = [
     # upstream, see #270: async-nats 0.53 requires nkeys ^0.4, nkeys 0.4.5
     # requires ed25519-dalek ^2, and ed25519-dalek 2 pins curve25519-dalek 4.
     # The fix (5.1.0) needs ed25519-dalek 3. Remove this entry once nkeys
-    # moves to ed25519-dalek 3 and async-nats picks it up.
+    # moves to ed25519-dalek 3 and async-nats picks it up. nkeys 0.6 is out;
+    # async-nats 0.53 (latest) still needs ^0.4.
     { id = "RUSTSEC-2026-0620", reason = "upstream blocked: async-nats -> nkeys -> ed25519-dalek 2 -> curve25519-dalek 4 (#270)" },
 ]

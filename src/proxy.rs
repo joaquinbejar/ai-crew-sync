@@ -3200,18 +3200,24 @@ pub async fn run(opts: ProxyOptions) -> anyhow::Result<()> {
     let ct = CancellationToken::new();
     let keepalive = tokio::spawn(proxy.clone().keepalive(ct.child_token()));
 
-    let running = proxy
-        .clone()
-        .serve(rmcp::transport::stdio())
-        .await
-        .context("MCP initialize over stdio failed")?;
-    let quit = running.waiting().await;
-    tracing::debug!(?quit, "host closed the connection");
+    let served = proxy.clone().serve(rmcp::transport::stdio()).await;
+    // A host can close the pipe before the handshake completes, for example
+    // right after `server/discover`, while the connect it started is still
+    // running. Shut down the same way, so a resume that already rotated the
+    // secret writes its new proof before the process exits (#276).
+    let served = match served {
+        Ok(running) => {
+            let quit = running.waiting().await;
+            tracing::debug!(?quit, "host closed the connection");
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
 
     ct.cancel();
     let _ = keepalive.await;
     proxy.shutdown().await;
-    Ok(())
+    served.context("MCP initialize over stdio failed")
 }
 
 #[cfg(test)]
