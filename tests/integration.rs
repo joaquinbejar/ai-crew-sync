@@ -18864,11 +18864,13 @@ async fn an_inherited_claude_session_id_never_takes_over_the_parent() {
 async fn discover_answers_within_the_host_bound_while_the_bus_is_slow() {
     use std::time::{Duration, Instant};
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
+    // Accepts and holds every connection without answering; aborted at the
+    // end so the listener and its sockets go with the test.
+    let silent_bus = tokio::spawn(async move {
         let mut held = Vec::new();
-        for stream in listener.incoming().flatten() {
+        while let Ok((stream, _)) = listener.accept().await {
             held.push(stream);
         }
     });
@@ -18908,6 +18910,8 @@ async fn discover_answers_within_the_host_bound_while_the_bus_is_slow() {
     assert!(said.contains("Connecting to the team bus"), "{said}");
     assert!(!said.contains("Not connected"), "{said}");
     let _ = client.cancel().await;
+    silent_bus.abort();
+    let _ = silent_bus.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

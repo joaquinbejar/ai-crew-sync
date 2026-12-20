@@ -112,6 +112,11 @@ const DISCOVER_WAIT: Duration = Duration::from_secs(2);
 /// What the instructions say while `server/discover` has answered before the
 /// connect finished.
 const CONNECTING_REASON: &str = "connecting to the team bus";
+/// How long `shutdown` waits for a connect `server/discover` left running.
+/// A resume rotates the window's secret before the tool list arrives, and
+/// the new proof reaches disk only at the end of the connect: exiting
+/// earlier would leave the old secret on disk and strand the window.
+const ADMISSION_DRAIN: Duration = Duration::from_secs(20);
 
 pub const CONFIGURE_TOOL: &str = "configure_session";
 pub const STATUS_TOOL: &str = "session_status";
@@ -554,6 +559,9 @@ pub struct Proxy {
     /// `initialized`, so the first requests wait for the project it finds
     /// instead of racing it. Bounded by [`ROOTS_WAIT`].
     roots_gate: Arc<Mutex<()>>,
+    /// The connect `server/discover` started and stopped waiting for, so
+    /// `shutdown` can let it finish persisting its credential.
+    admission: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// The gate, taken while answering `initialize` and handed to the
     /// discovery `initialized` starts. Taken there because the `initialize`
     /// answer precedes every later request of the client, whereas the
@@ -1414,6 +1422,7 @@ impl Proxy {
             project_dir,
             pending_claude: Arc::new(Mutex::new(pending)),
             roots_gate: Arc::new(Mutex::new(())),
+            admission: Arc::new(std::sync::Mutex::new(None)),
             roots_hold: Arc::new(std::sync::Mutex::new(None)),
         };
         if !deferred {
@@ -2796,6 +2805,16 @@ impl Proxy {
 
     /// Go quiet on the bus; the host is closing this window.
     pub async fn shutdown(&self) {
+        // A connect still running from `server/discover` may have rotated the
+        // secret already; let it reach `write_binding` before going away.
+        let admission = self.admission.lock().ok().and_then(|mut s| s.take());
+        if let Some(admission) = admission
+            && tokio::time::timeout(ADMISSION_DRAIN, admission)
+                .await
+                .is_err()
+        {
+            tracing::warn!("the bus connect was still running at exit");
+        }
         let remote = {
             let st = self.state.read().await;
             st.connected.as_ref().map(|c| c.remote.clone())
@@ -3020,11 +3039,16 @@ impl ServerHandler for Proxy {
         // connect to finish, as they always did.
         let this = self.clone();
         let client = context.meta.client_info();
-        let admission = tokio::spawn(async move { this.admit(client.as_ref()).await });
-        if tokio::time::timeout(DISCOVER_WAIT, admission)
+        let mut admission = tokio::spawn(async move { this.admit(client.as_ref()).await });
+        if tokio::time::timeout(DISCOVER_WAIT, &mut admission)
             .await
             .is_err()
         {
+            // Still connecting: keep the handle so `shutdown` waits for the
+            // connect to write its credential before the process exits.
+            if let Ok(mut slot) = self.admission.lock() {
+                *slot = Some(admission);
+            }
             // The instructions this answer carries must not claim the bus is
             // unreachable: say it is still connecting. A failed connect
             // overwrites the reason with its own.
