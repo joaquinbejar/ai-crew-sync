@@ -181,7 +181,7 @@ pub struct SessionAttention {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub last_inbox_read_at: Option<String>,
     /// How this window can be woken while idle, as the mechanism announced
-    /// it (`claude-watcher`, `codex-adapter`), or `unknown`. Descriptive
+    /// it (`claude-watcher`, `codex-adapter`, `agy-stream`), or `unknown`. Descriptive
     /// only: it is not proof that a wake will succeed.
     pub wake: String,
     /// When the wake announcement lapses unless renewed.

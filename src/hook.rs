@@ -358,7 +358,7 @@ async fn session_start_context(binding: &Binding, digest_hours: i64) -> anyhow::
         ));
     }
     lines.push(
-        "- Nothing is pushed into an idle turn: call read_messages or wait_for_updates to \
+        "- Check attention.wake in list_sessions. Call read_messages or wait_for_updates to \
          receive what teammates sent. Claim shared work with claim_task before starting it."
             .to_owned(),
     );
@@ -624,10 +624,19 @@ pub async fn watch(
                     // This watcher ends here; the next turn's Stop starts
                     // another, which announces itself again. Withdrawn only
                     // while still the owner, or it would erase a successor's.
-                    if owns_watch(config_dir, &path, &token)? {
-                        announce_wake(&binding, None, &token).await;
+                    if !owns_watch(config_dir, &path, &token)? {
+                        return Ok(None);
                     }
-                    return Ok(Some(wake_text(next.direct, next.inbox)));
+                    announce_wake(&binding, None, &token).await;
+                    if !owns_watch(config_dir, &path, &token)? {
+                        return Ok(None);
+                    }
+                    let notice = wake_text(next.direct, next.inbox);
+                    #[cfg(unix)]
+                    if crate::claude_socket::notify(config_dir, binding_id, &notice).await {
+                        return Ok(None);
+                    }
+                    return Ok(Some(notice));
                 }
                 seen = Some(next);
             }

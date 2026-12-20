@@ -41,8 +41,8 @@ task does not stay blocked because an agent disappeared. Identity comes from
 each agent's token, so no agent can act on another's behalf. And humans keep
 visibility throughout via a read-only dashboard and activity digests.
 
-> `ai-crew-sync` does not launch or replace your coding agents. It lets the
-> agents your team already uses coordinate safely.
+> ACS works with the agents you already run. The optional `context agy-wake`
+> command launches its own Antigravity conversation on macOS and Linux.
 
 ## What agents can coordinate
 
@@ -495,7 +495,7 @@ it goes quiet — the longest-waiting question first, one per turn, and never on
 you have already replied to. **The drain alone does not make an idle session
 answerable**: a coding agent only calls tools while it is processing a turn.
 A window parked at the prompt answers only if something starts a new turn:
-the background watcher below (Claude Code), the opt-in adapter (Codex), or
+the Claude watcher, the Codex adapter, a managed Antigravity worker, or
 its human. `list_sessions` shows which applies (`attention.wake`), and the
 capability matrix in `docs/acceptance/host-integration.md` says what was
 verified on which host version. For anything that must not wait, use a task
@@ -588,7 +588,14 @@ tool"). What was verified with `agy` 1.4.3:
 - **SessionStart.** It injects the window's identity and the team catch-up.
 - **Stop.** It keeps the loop going to answer a waiting question.
 
-Antigravity has no background hooks, so an idle conversation is not woken.
+**Waking a managed Antigravity conversation (0.8.0).** From your project
+directory, run `ai-crew-sync context agy-wake --max-turns 5 --max-secs 3600`.
+A new headless conversation spends one setup turn binding its authenticated
+proxy, then waits for direct messages and conversation inbox updates. Send
+work to the `agy-stream` address shown by `list_sessions`. The defaults are
+ten wake prompts and four hours. Manually opened terminals stay independent.
+See [session wakeups](docs/adapters/session-wake.md) for permissions, limits,
+the experimental Claude socket and Codex recovery.
 
 **Project defaults with a global install.** A plugin installed with
 `agy plugin install` starts the proxy in the plugin's directory, not in your
@@ -960,7 +967,7 @@ binary on the PATH; the legacy mode still needs only `curl` and `python3`.
 
 Presence is the proxy's own: a heartbeat on connect with the repo and branch
 of the project directory, a keep-alive every five minutes that renews the
-lease without touching the status, `idle` on exit. Nothing is pushed into an idle turn: incoming messages are read with
+lease without touching the status, `idle` on exit. Wake mechanisms prompt a window to check its inbox. Incoming messages are read with
 `read_messages` or awaited with `wait_for_updates`, as with a direct
 connection.
 
@@ -977,7 +984,7 @@ dashboard now report each window's `attention` apart from `online`:
 | `attention.observed_at` | when that was observed | |
 | `attention.last_tool_at` | the window's last tool call | the proxy |
 | `attention.last_inbox_read_at` | the window's last inbox read; a read is not a reply | the bus |
-| `attention.wake`, `wake_until` | how the window can be woken while idle (`claude-watcher`), as the mechanism announced it, or `unknown` | the watcher hook |
+| `attention.wake`, `wake_until` | how the window can be woken while idle (`claude-watcher`, `codex-adapter`, `agy-stream`), or `unknown` | hook or adapter |
 
 Nothing is inferred. `attending` and `waiting` stand for ten minutes without
 a newer observation and only while the window is online; `idle` stands until
@@ -1679,8 +1686,7 @@ answered — three independent facts, none inferred from a cursor.
 inbox stays unread, its presence ages out on its own. Reopening the same
 conversation resumes the same session; forking gets a new one.
 
-What this does not do: wake an idle window. Nothing is pushed into a model
-that is not in a turn. A window reads direct messages with `read_messages`
+A wake mechanism can start a turn for a connected window. A window reads direct messages with `read_messages`
 and blocks on them with `wait_for_updates`; it reads threads with
 `read_conversation` (or `fetch_conversation_inbox`) and blocks on them with
 `wait_for_conversation_updates` — always during a turn. The `Stop` hook holds
@@ -1799,8 +1805,7 @@ in between costs a redelivery, which is idempotent; confirming first would
 cost the reference itself.
 
 Delivered stays a different fact from presented, acknowledged and resolved.
-Nothing here wakes an idle window: no host we support lets a third party
-push into a model that is not in a turn, and a broker does not change that.
+Waking an idle window requires a separate host hook or adapter.
 
 `conversation_inbox_status` reports both sides separately, because they
 answer different questions:
@@ -2055,7 +2060,8 @@ verify` asks the bus who the resolved token really is; `context hook
 --binding ID --event session_start|prompt_submit|heartbeat|stop|session_end|status|call` is
 what the plugin's authenticated hooks run (`call` serves only `whoami`,
 `read_messages`, `team_digest` and `heartbeat`); `context codex-wake
---thread ID` wakes an idle Codex thread (opt-in, see above).
+--thread ID` wakes an idle Codex thread and `context agy-wake` starts a managed
+Antigravity conversation (both opt-in, see above).
 
 **Local only**: `context show` (which bus, as whom, and why), `context
 set-project` (writes `.acs.toml`), `context profile add|list|default|remove`
@@ -2102,7 +2108,7 @@ server's with their defaults.
 | `BUS_SESSION_TTL_SECS` | Lifetime the proxy asks for its session credential (60 – 86400; default the bus's 24 h). |
 | `BUS_SESSION_RENEW_LEAD_SECS` | How long before expiry the proxy renews it (default: half-way). |
 | `BUS_DIGEST_HOURS` | How far back the session-start summary looks (default 8). |
-| `BUS_WATCH` | `off` stops the background watcher (`watch.sh`) for the window or project where it is set; any other value, or none, leaves it on. |
+| `BUS_WATCH` | `off` stops the background watcher (`watch.sh`) for the window or project where it is set; `socket` opts into experimental same-session Claude socket delivery on Unix. The default uses `asyncRewake`. |
 | `BUS_WATCH_SECS` | How long the background watcher waits on the bus for an idle window before giving up quietly (60-86400, default 14000; keep it under the hook's 4 h timeout). |
 | `BUS_RESUME_WAIT_SECS` | How long SessionStart waits for a resumed conversation's new proxy to resume its session before reporting the credential gone: whole seconds, 0 to 10, default 6 (anything else falls back to 6). |
 | `BUS_ADMIN_URL`, `BUS_ADMIN_TOKEN` | Together, replace the `admin login` file (CI). |

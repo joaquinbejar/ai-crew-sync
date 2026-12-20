@@ -71,8 +71,10 @@ belongs to a process that is gone and may be taken over. SIGINT, SIGTERM or
 releases the thread. A start that fails (the daemon is not running, or the
 thread is unknown to it) takes no ownership at all.
 
-**Retries.** A failed attempt is retried after 2, 5 and 15 seconds, then
-recorded as failed. The next new message tries again.
+**Retries.** A safe failure is retried after 2, 5 and 15 seconds, then
+recorded as failed. After submitting `turn/start`, only an explicit RPC
+refusal is retried. A lost response records failure without resubmitting.
+The turn may have started, so inspect its history before manual recovery. The next new message tries again.
 
 **What it reports.** On the window's presence (`list_sessions`,
 `list_agents`), under `attention`:

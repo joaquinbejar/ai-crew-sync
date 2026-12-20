@@ -112,7 +112,7 @@ pub enum Ended {
 }
 
 /// Resolves on SIGINT, or SIGTERM where there is one.
-async fn stop_signal() {
+pub(crate) async fn stop_signal() {
     #[cfg(unix)]
     {
         if let Ok(mut term) =
@@ -448,9 +448,9 @@ async fn announce(binding: &Binding, ttl: Option<u64>, token: &str) {
 pub enum Delivery {
     /// Codex accepted the turn and said it started.
     Confirmed,
-    /// Codex accepted the turn; no start was seen in time.
+    /// Codex accepted the turn but its start could not be confirmed.
     Requested,
-    /// Every attempt failed.
+    /// Unable to verify submission, or all safe attempts failed.
     Failed(String),
 }
 
@@ -487,28 +487,29 @@ async fn deliver(
     mark: &WatchState,
 ) -> Option<Delivery> {
     let mut last = String::new();
-    for (attempt, pause) in DELIVERY_BACKOFF.iter().enumerate() {
+    for attempt in 0..=DELIVERY_BACKOFF.len() {
         match start_turn(socket, thread, binding, mark).await {
-            Ok(Some((mut app, turn))) => return Some(confirm(&mut app, thread, &turn).await),
-            Ok(None) => return None,
+            Ok(outcome) => return outcome,
             Err(e) => {
                 last = format!("{e:#}");
                 tracing::warn!(attempt = attempt + 1, error = %last, "codex wake attempt failed");
-                tokio::time::sleep(*pause).await;
+                if let Some(pause) = DELIVERY_BACKOFF.get(attempt) {
+                    tokio::time::sleep(*pause).await;
+                }
             }
         }
     }
     Some(Delivery::Failed(last))
 }
 
-/// Get the thread to idle and start the turn. The connection and the turn
-/// id on success.
+/// Only return an error when another attempt is safe. A timeout after
+/// submission is terminal because the turn might already be running.
 async fn start_turn(
     socket: &Path,
     thread: &str,
     binding: &Binding,
     mark: &WatchState,
-) -> anyhow::Result<Option<(AppServer, String)>> {
+) -> anyhow::Result<Option<Delivery>> {
     let mut app = AppServer::connect(socket, "ai-crew-sync-wake").await?;
     let read = app
         .request("thread/read", json!({"threadId": thread}))
@@ -522,10 +523,17 @@ async fn start_turn(
             json!({"threadId": thread, "excludeTurns": true}),
         )
         .await?;
-        status = "idle".into();
+        // Resuming can race another client starting a turn. Require positive
+        // evidence of idle before submitting anything.
+        let read = app
+            .request("thread/read", json!({"threadId": thread}))
+            .await?;
+        status = thread_status(&read["thread"])
+            .unwrap_or("unknown")
+            .to_owned();
     }
-    if status == "systemError" {
-        bail!("the Codex thread is in an error state");
+    if !matches!(status.as_str(), "idle" | "active") {
+        bail!("could not establish an idle or active Codex thread. Check the app-server");
     }
     let (mut direct, mut inbox) = (mark.direct, mark.inbox);
     if status == "active" {
@@ -552,11 +560,19 @@ async fn start_turn(
                 ),
             }),
         )
-        .await?;
-    let Some(turn) = started["turn"]["id"].as_str().map(str::to_owned) else {
-        bail!("Codex accepted turn/start without a turn id");
-    };
-    Ok(Some((app, turn)))
+        .await;
+    // A lost response can mean a running turn. Only an explicit RPC refusal
+    // permits a retry after submission.
+    match started {
+        Err(e) if e.is::<crate::codex::RpcError>() => bail!("Codex refused turn/start"),
+        Ok(value) => match value["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
+            Some(turn) => Ok(Some(confirm(&mut app, thread, turn).await)),
+            None => Ok(Some(Delivery::Requested)),
+        },
+        Err(_) => Ok(Some(Delivery::Failed(
+            "turn/start reply lost. Check the thread before retrying".into(),
+        ))),
+    }
 }
 
 /// Confirmed once Codex says the turn started. A connection that did not

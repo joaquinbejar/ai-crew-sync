@@ -82,13 +82,15 @@ State these to users rather than letting them discover them:
 - **Background delivery into an idle window, without a wake mechanism.** The
   bus cannot push into a model that is not in a turn. `wait_for_updates` and
   `wait_for_conversation_updates` block *during* a turn; the `Stop` hook holds
-  a turn open long enough to answer a blocking question. Only two mechanisms
-  start a new turn in an idle window:
+  a turn open long enough to answer a blocking question. Three mechanisms
+  can start a new turn in an idle window:
   - Claude Code's background watcher (`asyncRewake`);
   - the opt-in Codex adapter (`context codex-wake`), for threads hosted by
     the managed app-server daemon.
+  - `context agy-wake` for its own new headless worker (`agy-stream`, added after
+    the matrix above, real-host acceptance pending).
 
-  Everywhere else (Antigravity, ChatGPT desktop app threads, Codex without
+  Everywhere else (manual Antigravity terminals, ChatGPT desktop app threads, Codex without
   the adapter, any other MCP client) a window parked at the prompt answers
   nothing until its human types. `list_sessions` says which case a window is
   in (`attention.wake`). The durable inbox is no exception: it makes a
@@ -202,7 +204,7 @@ shows the window's `attention`.
 - **`last_wake: requested`, never `confirmed`.** Codex accepted the turn,
   but the adapter could not see it start. Look at the thread itself before
   doing anything else: no second turn is requested for the same news.
-- **Antigravity.** No idle wake exists. A resumed conversation binds on its
+- **Antigravity.** The interactive plugin alone cannot wake a window. See the [managed worker test](../adapters/session-wake.md). A resumed conversation binds on its
   first ai-crew-sync tool call; until then its hooks stay silent.
 
 ### Reporting

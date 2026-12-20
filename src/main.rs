@@ -554,6 +554,18 @@ enum ContextCmd {
         #[arg(long)]
         host: Option<String>,
     },
+    /// Start a fresh Antigravity worker and wake it for this window's inbox.
+    /// Requires agy on PATH and an authenticated ACS proxy. Starts one
+    /// setup turn, then one turn per burst of new messages.
+    #[cfg(unix)]
+    AgyWake {
+        /// Maximum worker lifetime including startup, in seconds.
+        #[arg(long, default_value_t = 14400, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        max_secs: u64,
+        /// Stop after this many inbox turns, excluding the setup turn.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+        max_turns: u32,
+    },
     /// Wake an idle Codex thread when the bus has something new for its
     /// window, through the local Codex app-server (`turn/start`). Opt-in and
     /// explicit: one thread per process, named by its id, which must be the
@@ -732,10 +744,12 @@ async fn main() -> anyhow::Result<()> {
 
     // The stdio proxy owns stdout for MCP framing; its logs go to stderr.
     // Everything else keeps logging to stdout as before.
-    let stdio = matches!(
-        cli.command,
-        Command::Mcp(_) | Command::Context(ContextCmd::CodexWake { .. })
-    );
+    let stdio = match &cli.command {
+        Command::Mcp(_) | Command::Context(ContextCmd::CodexWake { .. }) => true,
+        #[cfg(unix)]
+        Command::Context(ContextCmd::AgyWake { .. }) => true,
+        _ => false,
+    };
     // The proxy reports every failed request to the bus itself, in the
     // bus's words. rmcp's transport logs the same failure again at WARN and
     // ERROR (an unparsed refusal body, a worker quitting), which made an
@@ -1489,6 +1503,13 @@ async fn run_context(cmd: ContextCmd) -> anyhow::Result<()> {
                     f = context::PROJECT_FILE
                 );
             }
+        }
+        #[cfg(unix)]
+        ContextCmd::AgyWake {
+            max_secs,
+            max_turns,
+        } => {
+            ai_crew_sync::agy_wake::run(&context::config_dir()?, max_secs, max_turns).await?;
         }
         #[cfg(not(unix))]
         ContextCmd::CodexWake { .. } => {

@@ -17992,6 +17992,7 @@ struct FakeCodexState {
     idle_after: Option<std::time::Duration>,
     /// Refuse turn/start.
     fail_turn_start: bool,
+    lose_start_reply: bool,
     /// Refuse thread/turns/list, so a started turn cannot be confirmed.
     fail_turns_list: bool,
     /// The text of every turn started.
@@ -18143,6 +18144,10 @@ impl FakeCodex {
                             st.status = "active".into();
                             let text = params["input"][0]["text"].as_str().unwrap_or("").to_owned();
                             st.turns.push(text);
+                            if st.lose_start_reply {
+                                st.status = "idle".into();
+                                return;
+                            }
                             let turn = format!("turn-{}", st.turns.len());
                             // Like the real one, no turn/started for a client that
                             // did not start or resume the thread: the adapter has to
@@ -18384,6 +18389,17 @@ async fn the_codex_adapter_wakes_an_idle_thread_for_news_only() {
     }
     assert_eq!(e["attention"]["last_wake"], "failed", "{e}");
     assert_eq!(codex.turns().len(), 3);
+
+    // A reply lost after accepting the turn must not trigger a retry.
+    {
+        let mut st = codex.state.lock().unwrap();
+        st.fail_turn_start = false;
+        st.lose_start_reply = true;
+    }
+    dm("accept exactly once").await;
+    assert!(eventually(20, || codex.turns().len() == 4).await);
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert_eq!(codex.turns().len(), 4, "duplicated an ambiguous submission");
 
     drop(restarted);
     let _ = marta.cancel().await;
@@ -19071,6 +19087,183 @@ async fn antigravity_hooks_answer_in_antigravitys_contract() {
 
     let _ = marta.cancel().await;
     let _ = window.cancel().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    h.shutdown().await;
+}
+
+/// Model the headless host with a real pipe. The authenticated window and
+/// its teammate still use the real proxy, bus and database.
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_worker_wakes_only_its_window_and_keeps_bodies_private() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    let h = require_db!("t_ag_wake");
+    let token = seed_agent(&h.pool, "acme", "joaquin").await;
+    let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
+    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
+    std::fs::write(dir.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let id = Uuid::new_v4().to_string();
+    let proxy = spawn_proxy(&dir, &dir, &[], &[("ANTIGRAVITY_CONVERSATION_ID", &id)]).await;
+    let status = call(&proxy, "session_status", json!({})).await;
+    assert_eq!(status["binding"], "antigravity");
+    let address = status["address"].as_str().unwrap();
+    let exe = dir.join("agy");
+    std::fs::write(&exe,r#"#!/bin/sh
+set -eu
+[ "$*" = "--input-format stream-json --output-format stream-json" ]
+[ -z "${BUS_TOKEN:-}" ]
+IFS= read -r init
+printf '%s\n' "$init" > prompts
+printf '{"event":"init","conversation_id":"%s"}\n' "$TEST_ID"
+reply() {
+    printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"private response"}}\n' "$TEST_ID"
+}
+reply
+while IFS= read -r msg; do
+    printf '%s\n' "$msg" >> prompts
+    reply
+done
+"#).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_ai-crew-sync"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("BUS_CONFIG_DIR", &dir)
+        .env("TEST_ID", &id)
+        .env("BUS_TOKEN", "private token")
+        .current_dir(&dir)
+        .args([
+            "context",
+            "agy-wake",
+            "--max-secs",
+            "60",
+            "--max-turns",
+            "2",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let prompts = || std::fs::read_to_string(dir.join("prompts")).unwrap_or_default();
+    for _ in 0..50 {
+        if session_entry(&marta, address).await["attention"]["wake"] == "agy-stream" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        session_entry(&marta, address).await["attention"]["wake"],
+        "agy-stream"
+    );
+    call(
+        &marta,
+        "post_message",
+        json!({"to":address,"body":"private question"}),
+    )
+    .await;
+    assert!(eventually(15, || prompts().lines().count() == 2).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(prompts().lines().count(), 2);
+    call(
+        &marta,
+        "post_message",
+        json!({"to":address,"body":"private follow-up"}),
+    )
+    .await;
+    let output = tokio::time::timeout(Duration::from_secs(20), worker.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(output.stdout.is_empty() && !log.contains("private"));
+    let sent = prompts();
+    assert_eq!(sent.lines().count(), 3);
+    assert!(
+        sent.contains("session_status")
+            && sent.contains("2 unread direct message")
+            && !sent.contains("private")
+    );
+    let entry = session_entry(&marta, address).await;
+    assert_eq!(entry["attention"]["wake"], "unknown");
+    assert_eq!(entry["attention"]["last_wake"], "confirmed");
+    let _ = proxy.cancel().await;
+    let _ = marta.cancel().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_hook_routes_one_notice_to_its_own_inbox_socket() {
+    use tokio::{
+        io::AsyncReadExt,
+        net::UnixListener,
+        time::{Duration, timeout},
+    };
+
+    let h = require_db!("t_claude_socket");
+    let token = seed_agent(&h.pool, "acme", "joaquin").await;
+    let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
+    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
+    std::fs::write(dir.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let id = Uuid::new_v4().to_string();
+    let proxy = spawn_claude_proxy(&dir, &dir, &[], &[("CLAUDE_CODE_SESSION_ID", &id)]).await;
+    let status = call(&proxy, "session_status", json!({})).await;
+    assert_eq!(status["binding"], "claude-code");
+    let address = status["address"].as_str().unwrap();
+    let path = std::path::PathBuf::from(format!("/tmp/acs-{}.sock", Uuid::new_v4()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let watcher = tokio::process::Command::new(env!("CARGO_BIN_EXE_ai-crew-sync"))
+        .env_clear()
+        .current_dir(&dir)
+        .env("BUS_CONFIG_DIR", &dir)
+        .env("BUS_WATCH", "socket")
+        .env("CLAUDE_CODE_SESSION_ID", &id)
+        .env("CLAUDE_CODE_MESSAGING_SOCKET", &path)
+        .env("CLAUDE_CODE_MESSAGING_TOKEN", "private token")
+        .args(["context", "hook", "--binding", &id, "--event", "watch"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mark = ai_crew_sync::context::binding_path(&dir, &id).with_extension("watch");
+    assert!(
+        eventually(10, || std::fs::read_to_string(&mark)
+            .is_ok_and(|s| s.contains("\"primed\":true")))
+        .await
+    );
+    call(
+        &marta,
+        "post_message",
+        json!({"to":address,"body":"private question"}),
+    )
+    .await;
+    let output = timeout(Duration::from_secs(22), watcher.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (mut client, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut line = String::new();
+    client.read_to_string(&mut line).await.unwrap();
+    assert_eq!(line.lines().count(), 1);
+    assert!(!line.contains("private") && line.contains("1 unread direct message"));
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("unread direct message"));
+    std::fs::remove_file(path).unwrap();
+    let _ = proxy.cancel().await;
+    let _ = marta.cancel().await;
     let _ = std::fs::remove_dir_all(&dir);
     h.shutdown().await;
 }
