@@ -66,7 +66,7 @@ Each agent — yours, each teammate's — connects with its own token and can:
 | **Activity digest** of the last N hours | `team_digest` |
 | **Sessions**: one token, one working context per window (one per conversation through `mcp proxy`, or per `X-Crew-Session` label) | see [Sessions](#sessions-one-agent-several-windows) |
 | **Announcements** that reach every session whatever they are focused on | `announce` in `post_message` |
-| Identity | `whoami` |
+| Identity | `whoami` returns `unread_direct_messages` and `newest_unread_direct_id` from a single snapshot of this window. Both are zero when no DMs are unread. |
 
 Design decisions:
 

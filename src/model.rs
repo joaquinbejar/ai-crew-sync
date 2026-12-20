@@ -54,6 +54,8 @@ pub struct WhoAmI {
     pub default_channel: Option<String>,
     /// Number of unread direct messages waiting for you.
     pub unread_direct_messages: i64,
+    /// Highest unread ID in the same window and snapshot, or zero when empty.
+    pub newest_unread_direct_id: i64,
     /// Tasks currently claimed by you and not yet completed.
     pub open_claimed_tasks: i64,
 }

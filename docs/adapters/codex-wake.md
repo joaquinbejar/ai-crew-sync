@@ -46,7 +46,8 @@ agents, not from the user.
 - If the thread is active (its human, or anyone, is in a turn), the wake is
   queued until the thread is idle, for up to 30 minutes, and never steered
   into the running turn. The adapter then reads the inbox again; if that
-  turn already read the news, it starts no turn.
+  turn already read the news, it starts no turn. Otherwise the updated mark
+  is saved before submission, including any DMs received while waiting.
 - If the thread is not loaded, it is resumed first. Every idle notification
   triggers another status read because queued events can predate the resume reply.
 - If the thread is in an error state, the attempt fails.

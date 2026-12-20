@@ -23,6 +23,12 @@ Installing ACS starts no worker. The server keeps its existing Postgres and
 optional JetStream configuration. There is no new database, port, migration
 or remote permission. Existing Claude and Codex setups keep their defaults.
 
+For direct messages, `whoami` returns `unread_direct_messages` and
+`newest_unread_direct_id` from a single query scoped to this window.
+An empty inbox returns zero for both. The adapters use the same snapshot
+for the prompt count and saved arrival mark. Older servers require a separate
+history lookup and cannot provide that guarantee.
+
 All three watchers compare `conversation_inbox_status.pending_heads` between
 readings. Each visible conversation has its own highest pending sequence.
 If two messages are delivered and a new one arrives, the total drops from

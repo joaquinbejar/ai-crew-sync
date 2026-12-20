@@ -1199,7 +1199,7 @@ async fn whoami_reports_pending_work() {
         json!({"to": "joaquin", "body": "ping"}),
     )
     .await;
-    call(
+    let last = call(
         &marta,
         "post_message",
         json!({"to": "joaquin", "body": "ping again"}),
@@ -1215,11 +1215,13 @@ async fn whoami_reports_pending_work() {
 
     let me = call(&joaquin, "whoami", json!({})).await;
     assert_eq!(me["unread_direct_messages"], 2);
+    assert_eq!(me["newest_unread_direct_id"], last["message"]["id"]);
     assert_eq!(me["open_claimed_tasks"], 1);
 
     call(&joaquin, "read_messages", json!({"scope": "inbox"})).await;
     let me = call(&joaquin, "whoami", json!({})).await;
     assert_eq!(me["unread_direct_messages"], 0);
+    assert_eq!(me["newest_unread_direct_id"], 0);
 
     let _ = joaquin.cancel().await;
     let _ = marta.cancel().await;
@@ -3566,6 +3568,10 @@ async fn a_direct_message_can_address_one_session_of_a_person() {
         "a reply needs to know which window asked"
     );
 
+    let target = call(&market, "whoami", json!({})).await;
+    let sibling = call(&core, "whoami", json!({})).await;
+    assert_eq!(target["newest_unread_direct_id"], sent["message"]["id"]);
+    assert_eq!(sibling["newest_unread_direct_id"], 0);
     let inbox = call(&market, "read_messages", json!({"scope": "inbox"})).await;
     assert_eq!(inbox["messages"][0]["body"], "rebase onto main first");
 
@@ -18363,14 +18369,18 @@ async fn the_codex_adapter_wakes_an_idle_thread_for_news_only() {
     {
         let mut st = codex.state.lock().unwrap();
         st.status = "notLoaded".into();
-        st.idle_after = Some(std::time::Duration::from_millis(1500));
+        st.idle_after = Some(std::time::Duration::from_secs(3));
     }
     dm("and another thing").await;
+    assert!(eventually(20, || codex.state.lock().unwrap().resumed == 1).await);
+    // This arrival is included in the post-idle snapshot. Restarting with
+    // all five messages still unread must not replay it.
+    dm("arrived during the busy turn").await;
     assert!(
         eventually(30, || codex.turns().len() == 3).await,
         "no wake after idle"
     );
-    assert_eq!(codex.state.lock().unwrap().resumed, 1);
+    assert!(codex.turns()[2].contains("5 unread direct message"));
     assert_eq!(codex.state.lock().unwrap().started_while_active, 0);
 
     // Stopped with SIGTERM, it releases the thread and withdraws its

@@ -70,7 +70,7 @@ y puede:
 | **Resumen de actividad** de las últimas N horas | `team_digest` |
 | **Sesiones**: un token, un contexto de trabajo por ventana (una por conversación con `mcp proxy`, o por etiqueta `X-Crew-Session`) | ver [Sesiones](#sesiones-un-agente-varias-ventanas) |
 | **Anuncios** que llegan a todas las sesiones estén en lo que estén | `announce` en `post_message` |
-| Identidad | `whoami` |
+| Identidad | `whoami` devuelve `unread_direct_messages` y `newest_unread_direct_id` en una sola consulta para esta ventana. Ambos valen cero si no hay mensajes directos sin leer. |
 
 Decisiones de diseño:
 

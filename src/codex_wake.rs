@@ -346,7 +346,10 @@ async fn watch(
                 // The delivery can wait a long time on a busy thread: keep
                 // the record and the announcement alive, and honour a stop
                 // or the deadline meanwhile.
-                let delivery = deliver(&opts.socket, &opts.thread, &binding, &mark);
+                let delivery =
+                    deliver(&opts.socket, &opts.thread, &binding, &mut mark, |updated| {
+                        save_mark(config_dir, path, token, updated)
+                    });
                 tokio::pin!(delivery);
                 let mut tick = tokio::time::interval(KEEPALIVE_DURING_DELIVERY);
                 tick.tick().await;
@@ -474,11 +477,12 @@ async fn deliver(
     socket: &Path,
     thread: &str,
     binding: &Binding,
-    mark: &WatchState,
+    mark: &mut WatchState,
+    save: impl Fn(&WatchState) -> anyhow::Result<()>,
 ) -> Option<Delivery> {
     let mut last = String::new();
     for attempt in 0..=DELIVERY_BACKOFF.len() {
-        match start_turn(socket, thread, binding, mark).await {
+        match start_turn(socket, thread, binding, mark, &save).await {
             Ok(outcome) => return outcome,
             Err(e) => {
                 last = format!("{e:#}");
@@ -506,7 +510,8 @@ async fn start_turn(
     socket: &Path,
     thread: &str,
     binding: &Binding,
-    mark: &WatchState,
+    mark: &mut WatchState,
+    save: &impl Fn(&WatchState) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<Delivery>> {
     let mut app = AppServer::connect(socket, "ai-crew-sync-wake").await?;
     let read = app
@@ -533,15 +538,17 @@ async fn start_turn(
     if !matches!(status.as_str(), "idle" | "active") {
         bail!("could not establish an idle or active Codex thread. Check the app-server");
     }
-    let (mut direct, mut inbox) = (mark.direct, mark.inbox);
     if status == "active" {
         // Never a second turn: wait until the human's (or anyone's) turn is
         // over, then look again: that turn may have read the news itself.
         wait_until_idle(&mut app, thread).await?;
         let now = hook::pending_for_window(binding).await?;
-        direct = now.direct;
-        inbox = now.inbox.unwrap_or(inbox);
-        if direct == 0 && inbox == 0 {
+        // The refreshed prompt may include more arrivals. Persist exactly
+        // that snapshot before submission so they do not wake us twice.
+        let updated = hook::watch_step(mark, now).1;
+        save(&updated)?;
+        *mark = updated;
+        if mark.direct == 0 && mark.inbox == 0 {
             return Ok(None);
         }
     }
@@ -550,7 +557,7 @@ async fn start_turn(
             "turn/start",
             json!({
                 "threadId": thread,
-                "input": [{"type": "text", "text": hook::wake_text(direct, inbox)}],
+                "input": [{"type": "text", "text": hook::wake_text(mark.direct, mark.inbox)}],
                 // Names the news this turn is for, so it can be told apart
                 // in the thread's history.
                 "clientUserMessageId": wake_id(mark),

@@ -440,21 +440,33 @@ fn write_watch_state(path: &Path, state: &WatchState) -> anyhow::Result<()> {
 /// has conversations at all. A history read (`only_new: false`) never moves
 /// the window's read cursor.
 pub(crate) async fn pending_for_window(binding: &Binding) -> anyhow::Result<Reading> {
-    // Read the ID before the count. Otherwise a DM between the calls
-    // could advance the mark while the old unread count still says zero.
-    let newest = call_as_window(
-        binding,
-        "read_messages",
-        json!({"scope": "inbox", "only_new": false, "limit": 1}),
-    )
-    .await?;
-    let newest_direct = newest["messages"]
-        .as_array()
-        .and_then(|m| m.first())
-        .and_then(|m| m["id"].as_i64())
-        .unwrap_or(0);
     let who = call_as_window(binding, "whoami", json!({})).await?;
-    let direct = who["unread_direct_messages"].as_i64().unwrap_or(0);
+    let direct = who["unread_direct_messages"]
+        .as_i64()
+        .context("missing unread count")?;
+    let newest_direct = if let Some(id) = who["newest_unread_direct_id"].as_i64() {
+        // Both values describe one SQL snapshot. No message bodies needed.
+        id
+    } else if direct == 0 {
+        0
+    } else {
+        // Older buses expose only a count. Bracket the history lookup with
+        // counts and retry later if the inbox changed during the lookup.
+        let newest = call_as_window(
+            binding,
+            "read_messages",
+            json!({"scope": "inbox", "only_new": false, "limit": 1}),
+        )
+        .await?;
+        let after = call_as_window(binding, "whoami", json!({})).await?;
+        anyhow::ensure!(
+            after["unread_direct_messages"].as_i64() == Some(direct),
+            "legacy inbox changed during the read"
+        );
+        newest["messages"][0]["id"]
+            .as_i64()
+            .context("missing latest direct message")?
+    };
     // Opt-in per team: a team without conversations refuses the call, and
     // has no inbox to report. Any failure leaves the figure unknown.
     let status = call_as_window(binding, "conversation_inbox_status", json!({}))
