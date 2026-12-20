@@ -2206,7 +2206,7 @@ TEST_DATABASE_URL=$DATABASE_URL TEST_NATS_URL=nats://127.0.0.1:4222 cargo test
 
 ### Política de toolchain
 
-El MSRV del crate es el `rust-version` de `Cargo.toml` (**1.98.1**). CI lo
+El MSRV del crate es el `rust-version` de `Cargo.toml` (**1.100.1**). CI lo
 comprueba en cada push: un job con la stable actual (formato, Clippy, tests)
 y otro que compila y testea con el MSRV fijado, así una dependencia que
 exija un compilador más nuevo falla antes de publicar y no en tu

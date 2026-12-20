@@ -19426,3 +19426,121 @@ async fn claude_hook_routes_one_notice_to_its_own_inbox_socket() {
     let _ = std::fs::remove_dir_all(&dir);
     h.shutdown().await;
 }
+
+/// A front for the bus that relays every request, except that the first
+/// `tools/list` after a `resume_session` is held for `delay` before it goes
+/// through: the bus rotated the secret and the window has not yet heard
+/// back the tool list.
+async fn spawn_slow_tools_front(bus: String, delay: std::time::Duration) -> String {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let resumed = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicBool::new(false));
+    let http = reqwest::Client::new();
+    let app = axum::Router::new().fallback(
+        move |method: axum::http::Method,
+              uri: axum::http::Uri,
+              headers: axum::http::HeaderMap,
+              body: axum::body::Bytes| {
+            let (resumed, held, http, bus) =
+                (resumed.clone(), held.clone(), http.clone(), bus.clone());
+            async move {
+                let text = String::from_utf8_lossy(&body);
+                if text.contains("\"name\":\"resume_session\"") {
+                    resumed.store(true, Ordering::SeqCst);
+                }
+                if text.contains("\"method\":\"tools/list\"")
+                    && resumed.load(Ordering::SeqCst)
+                    && !held.swap(true, Ordering::SeqCst)
+                {
+                    tokio::time::sleep(delay).await;
+                }
+                let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+                let mut req = http.request(method, format!("{bus}{path}"));
+                for (k, v) in &headers {
+                    if k != axum::http::header::HOST && k != axum::http::header::CONTENT_LENGTH {
+                        req = req.header(k, v);
+                    }
+                }
+                let resp = req.body(body).send().await.unwrap();
+                let mut out = axum::response::Response::builder().status(resp.status());
+                for (k, v) in resp.headers() {
+                    if k != axum::http::header::CONTENT_LENGTH
+                        && k != axum::http::header::TRANSFER_ENCODING
+                    {
+                        out = out.header(k, v);
+                    }
+                }
+                out.body(axum::body::Body::from_stream(resp.bytes_stream()))
+                    .unwrap()
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+/// #276: `server/discover` answers before the connect finishes. A resume
+/// that already rotated the secret while the tool list is still on its way
+/// must reach disk even when the host closes the window in between, so the
+/// reopened conversation resumes with the rotated proof.
+#[tokio::test]
+async fn closing_during_a_delayed_tool_list_keeps_the_rotated_credential() {
+    use std::time::Duration;
+    let h = require_db!("t_proxy_close_during_tools");
+    let token = seed_agent(&h.pool, "acme", "joaquin").await;
+    let front = spawn_slow_tools_front(h.base.clone(), Duration::from_secs(3)).await;
+    let dir = proxy_config_dir(&front, &[("acme", "acme", "joaquin", &token)]);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let id = format!("cc-close-{}", Uuid::new_v4());
+    let env = [("CLAUDE_CODE_SESSION_ID", id.as_str())];
+    let secret = || {
+        ai_crew_sync::context::read_binding(&dir, &id)
+            .and_then(|b| b.session_token)
+            .expect("a stored session credential")
+    };
+
+    // First window: registers and stores its credential.
+    let first = connect_modern_as(
+        client_named("claude-code"),
+        proxy_transport(&dir, &repo, &[], &env),
+    )
+    .await;
+    let status = call(&first, "session_status", json!({})).await;
+    assert_eq!(status["connected"], true, "{status}");
+    let session = status["session"].clone();
+    let _ = first.cancel().await;
+    let registered = secret();
+
+    // Reopened: the resume rotates the secret, then the tool list is held.
+    // Discover answers anyway, and the host closes the window right away.
+    let second = connect_modern_as(
+        client_named("claude-code"),
+        proxy_transport(&dir, &repo, &[], &env),
+    )
+    .await;
+    let _ = second.cancel().await;
+    let rotated = secret();
+    assert_ne!(
+        rotated, registered,
+        "the rotated credential never reached disk before the proxy exited"
+    );
+
+    // Reopened again: it resumes with what is on disk and is the same window.
+    let third = connect_modern_as(
+        client_named("claude-code"),
+        proxy_transport(&dir, &repo, &[], &env),
+    )
+    .await;
+    let status = call(&third, "session_status", json!({})).await;
+    assert_eq!(status["connected"], true, "{status}");
+    assert_eq!(status["session"], session, "{status}");
+    let _ = third.cancel().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    h.shutdown().await;
+}

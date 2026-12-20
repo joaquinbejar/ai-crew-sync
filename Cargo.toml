@@ -2,7 +2,7 @@
 name = "ai-crew-sync"
 version = "0.8.0"
 edition = "2024"
-rust-version = "1.98.1"
+rust-version = "1.100.1"
 description = "MCP server that lets a team's AI coding agents (Claude Code, Codex, Cursor or any MCP client) exchange messages, coordinate tasks, share presence and keep shared notes, backed by Postgres"
 license = "MIT"
 repository = "https://github.com/joaquinbejar/ai-crew-sync"
@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 url = "2"
-rmcp = { version = "3.12", features = [
+rmcp = { version = "3.16", features = [
     "server",
     "macros",
     "schemars",
@@ -40,9 +40,9 @@ axum = "0.8"
 # crate in the binary (`cargo tree -d`). Drop back to "0.6" if that duplicate
 # matters more than tracking the latest release.
 tower-http = { version = "0.7", features = ["trace", "cors", "limit"] }
-http = "1.5"
+http = "1.6"
 
-tokio = { version = "1.53", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7"
 
 sqlx = { version = "0.9", default-features = false, features = [
@@ -59,7 +59,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-uuid = { version = "1.26", features = ["v4", "serde"] }
+uuid = { version = "1.29", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -73,7 +73,7 @@ dotenvy = "0.15"
 rpassword = "7.5"
 # Local profiles (~/.config/ai-crew-sync/profiles.toml) and project defaults
 # (.acs.toml).
-toml = "1.1"
+toml = "1.2"
 sha2 = "0.11"
 rand = "0.10"
 hex = "0.4"
