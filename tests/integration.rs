@@ -10180,6 +10180,8 @@ async fn each_recipient_holds_its_own_durable_inbox() {
     );
 
     // Each window takes its own, and only its own.
+    let pending = call(&review, "conversation_inbox_status", json!({})).await;
+    assert!(pending["pending_fingerprint"].is_string());
     let first = call(&review, "fetch_conversation_inbox", json!({})).await;
     assert_eq!(first["references"].as_array().unwrap().len(), 1);
     assert_eq!(first["from_broker"], 1);
@@ -10214,6 +10216,9 @@ async fn each_recipient_holds_its_own_durable_inbox() {
         json!({"delivery_ids": [first["references"][0]["delivery_id"]]}),
     )
     .await;
+    let cleared = call(&review, "conversation_inbox_status", json!({})).await;
+    assert_eq!(cleared["undelivered"], 0);
+    assert!(cleared.get("pending_fingerprint").is_none());
     let delivered = |receipts: &Value, address: &str| -> bool {
         receipts["receipts"]
             .as_array()
@@ -13704,6 +13709,7 @@ async fn audit_project_revocation_closes_an_active_members_access() {
     );
     let status = call(&bob, "conversation_inbox_status", json!({})).await;
     assert_eq!(status["undelivered"], 0, "{status}");
+    assert!(status.get("pending_fingerprint").is_none());
 
     // A pending invitation cannot be accepted after the revocation.
     let err = call_expect_error(&dave, "join_conversation", json!({"conversation_id": cid})).await;

@@ -60,7 +60,7 @@ Each agent — yours, each teammate's — connects with its own token and can:
 | Authenticated windows: a credential that proves which window is calling, derived from your agent token | `register_session`, `resume_session`, `renew_session`, `revoke_session` |
 | **Conversations** (opt-in per team): addressed threads with explicit membership | `create_conversation`, `list_conversations`, `invite_to_conversation`, `join_conversation`, `leave_conversation`, `remove_conversation_member`, `transfer_membership`, `archive_conversation` |
 | Conversation messages with per-recipient receipts, and a long poll that returns counts | `send_conversation_message`, `read_conversation`, `get_conversation_message`, `ack_message`, `get_message_receipts`, `wait_for_conversation_updates` |
-| Each window's durable inbox of references, and what `delivered` may mean | `fetch_conversation_inbox`, `confirm_inbox_delivery`, `conversation_inbox_status` |
+| Per-window inbox, pending-set change detection and delivery confirmation | `fetch_conversation_inbox`, `confirm_inbox_delivery`, `conversation_inbox_status` |
 | Project threads, and audited recovery of a seat's history | `create_project`, `list_projects`, `grant_project_access`, `recover_conversation_history` |
 | Shared team memory (notes with history) | `set_note`, `get_note`, `list_notes`, `search_notes`, `delete_note` |
 | **Activity digest** of the last N hours | `team_digest` |
@@ -1813,6 +1813,7 @@ answer different questions:
 | Field | What it is |
 |---|---|
 | `undelivered` | The authority: messages addressed to this window that nobody has confirmed holding. |
+| `pending_fingerprint` | Optional hint for a nonempty inbox. A changed value at the same count can wake a window when a new message replaces one just delivered. Compare only within this window. |
 | `handed_out_unconfirmed` | References given to a process that never confirmed. After a crash this is expected; they are offered again. |
 | `broker_pending` / `broker_awaiting_ack` | A cache. It may lag. |
 | `broker_consumer_present` | `false` means the durable consumer is gone — expired, or removed. **That is not an empty inbox**: the bus rebuilds the references from its own records. |

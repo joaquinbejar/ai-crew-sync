@@ -818,6 +818,10 @@ pub struct InboxState {
     /// Messages addressed to this window that it has never confirmed
     /// holding. The authoritative number.
     pub undelivered: i64,
+    /// Opaque hint for detecting a different pending set of the same size.
+    /// Compare only for equality within this window. Never a receipt or cursor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_fingerprint: Option<String>,
     /// References handed to a process that has not confirmed them. A
     /// non-zero number here after a crash is expected: they are offered
     /// again.

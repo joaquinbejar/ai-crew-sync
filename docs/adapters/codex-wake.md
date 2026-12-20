@@ -27,8 +27,8 @@ directory). The credential never appears in argv, logs, the app-server
 connection or the model's context. A closed window ends the adapter.
 
 **What wakes the thread.** A direct message to the window newer than the
-last one it woke for, or more undelivered conversation messages addressed to
-the window. On the first run for a thread, what was already waiting does
+last one it woke for, more undelivered conversation messages, or a changed
+pending fingerprint at the same nonzero count. On the first run for a thread, what was already waiting does
 not wake it. A restarted adapter continues from the mark the previous one
 saved, so news that arrived while no adapter was running does wake the
 thread once. Messages that arrive together (within two seconds) wake it

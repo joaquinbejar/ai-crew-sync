@@ -64,7 +64,7 @@ y puede:
 | Ventanas autenticadas: una credencial que demuestra qué ventana llama, derivada de tu token de agente | `register_session`, `resume_session`, `renew_session`, `revoke_session` |
 | **Conversaciones** (opt-in por equipo): hilos dirigidos con pertenencia explícita | `create_conversation`, `list_conversations`, `invite_to_conversation`, `join_conversation`, `leave_conversation`, `remove_conversation_member`, `transfer_membership`, `archive_conversation` |
 | Mensajes de conversación con receipts por destinatario, y un long poll que devuelve cuentas | `send_conversation_message`, `read_conversation`, `get_conversation_message`, `ack_message`, `get_message_receipts`, `wait_for_conversation_updates` |
-| El inbox duradero de referencias de cada ventana, y lo que puede significar `delivered` | `fetch_conversation_inbox`, `confirm_inbox_delivery`, `conversation_inbox_status` |
+| Buzón por ventana, detección de cambios en los mensajes pendientes y confirmación de entrega | `fetch_conversation_inbox`, `confirm_inbox_delivery`, `conversation_inbox_status` |
 | Hilos de proyecto, y recuperación auditada de la historia de un asiento | `create_project`, `list_projects`, `grant_project_access`, `recover_conversation_history` |
 | Memoria compartida del equipo (notas con historial) | `set_note`, `get_note`, `list_notes`, `search_notes`, `delete_note` |
 | **Resumen de actividad** de las últimas N horas | `team_digest` |
@@ -1865,6 +1865,7 @@ responden a preguntas distintas:
 | Campo | Qué es |
 |---|---|
 | `undelivered` | La autoridad: mensajes dirigidos a esta ventana que nadie ha confirmado tener. |
+| `pending_fingerprint` | Indicador opcional para un buzón con pendientes. Si cambia sin variar la cantidad, la ventana puede despertar cuando llega un mensaje y se acaba de entregar otro. Compáralo solo dentro de la misma ventana. |
 | `handed_out_unconfirmed` | Referencias entregadas a un proceso que nunca confirmó. Tras una caída es lo esperado; se vuelven a ofrecer. |
 | `broker_pending` / `broker_awaiting_ack` | Una caché. Puede ir por detrás. |
 | `broker_consumer_present` | `false` significa que el consumer duradero ya no está: caducó, o lo borraron. **Eso no es un inbox vacío**: el bus reconstruye las referencias desde sus propios registros. |

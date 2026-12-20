@@ -409,6 +409,7 @@ fn primed(token: &str, reading: Reading) -> WatchState {
         direct: reading.direct,
         newest_direct: reading.newest_direct,
         inbox: reading.inbox.unwrap_or(0),
+        pending_fingerprint: reading.pending_fingerprint,
         primed: true,
     }
 }

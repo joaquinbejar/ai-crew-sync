@@ -23,6 +23,13 @@ Installing ACS starts no worker. The server keeps its existing Postgres and
 optional JetStream configuration. There is no new database, port, migration
 or remote permission. Existing Claude and Codex setups keep their defaults.
 
+All three watchers check the same pending counts. When the bus exposes
+`conversation_inbox_status.pending_fingerprint`, a change at an unchanged
+positive count also triggers a wake. This hint folds visible message IDs in
+one database snapshot. It never includes content. An older bus falls back to
+counts. Net decreases, hash collisions and changes during downtime may go
+unnoticed, so always use the authenticated inbox as the source of truth.
+
 ## Antigravity
 
 1. Run `agy` interactively first, sign in, install the ACS plugin and check
