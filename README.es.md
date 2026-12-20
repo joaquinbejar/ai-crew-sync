@@ -614,8 +614,9 @@ Dale a Antigravity su propio agente, como a cualquier otra herramienta (ver
 **Cómo despertar una conversación gestionada de Antigravity (0.8.0).** Desde
 el proyecto, ejecuta `ai-crew-sync context agy-wake --max-turns 5 --max-secs 3600`.
 ACS abre una conversación en segundo plano, consume un turno inicial para
-vincular el proxy autenticado y espera mensajes directos y avisos del buzón de
-conversaciones. Envía el trabajo a la dirección que aparece con `agy-stream`
+vincular el proxy autenticado y registra el estado inicial del buzón. Los mensajes
+anteriores no consumen turnos de activación. Espera a que aparezca la sesión y
+envía el trabajo a la dirección que aparece con `agy-stream`
 en `list_sessions`. Por defecto admite diez avisos durante cuatro horas. Las
 terminales abiertas manualmente siguen siendo independientes. La [guía de
 activación](docs/adapters/session-wake.md) explica los permisos, los límites,
@@ -1865,6 +1866,7 @@ responden a preguntas distintas:
 | Campo | Qué es |
 |---|---|
 | `undelivered` | La autoridad: mensajes dirigidos a esta ventana que nadie ha confirmado tener. |
+| `pending_heads` | Secuencia pendiente más alta de cada conversación visible. Si llega una nueva, la sesión se activa incluso cuando las entregas reducen el total de pendientes. |
 | `pending_fingerprint` | Indicador opcional para un buzón con pendientes. Si cambia sin variar la cantidad, la ventana puede despertar cuando llega un mensaje y se acaba de entregar otro. Compáralo solo dentro de la misma ventana. |
 | `handed_out_unconfirmed` | Referencias entregadas a un proceso que nunca confirmó. Tras una caída es lo esperado; se vuelven a ofrecer. |
 | `broker_pending` / `broker_awaiting_ack` | Una caché. Puede ir por detrás. |

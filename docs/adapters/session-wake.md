@@ -23,12 +23,15 @@ Installing ACS starts no worker. The server keeps its existing Postgres and
 optional JetStream configuration. There is no new database, port, migration
 or remote permission. Existing Claude and Codex setups keep their defaults.
 
-All three watchers check the same pending counts. When the bus exposes
-`conversation_inbox_status.pending_fingerprint`, a change at an unchanged
-positive count also triggers a wake. This hint folds visible message IDs in
-one database snapshot. It never includes content. An older bus falls back to
-counts. Net decreases, hash collisions and changes during downtime may go
-unnoticed, so always use the authenticated inbox as the source of truth.
+All three watchers compare `conversation_inbox_status.pending_heads` between
+readings. Each visible conversation has its own highest pending sequence.
+If two messages are delivered and a new one arrives, the total drops from
+three to two, yet the new sequence still triggers a wake. Deliveries alone
+do not trigger a wake. The count, sequence map and optional
+`pending_fingerprint` come from the same access-controlled snapshot.
+Older servers may offer only the fingerprint for equal-count replacements
+or only counts. Such servers can miss arrivals during a net decrease.
+Use the authenticated inbox as the source of truth.
 
 ## Antigravity
 
@@ -40,16 +43,23 @@ unnoticed, so always use the authenticated inbox as the source of truth.
    expose the proxy to this child. ACS clears inherited host-session overrides,
    the exported bus token and Claude messaging variables. It never uses
    `--dangerously-skip-permissions`.
-3. Look for `agy-stream` in `list_sessions`. Send a direct message to that
+3. The worker takes an initial inbox snapshot before advertising `agy-stream`.
+   Existing mail remains unread and does not spend a wake turn. Wait until
+   `list_sessions` shows `agy-stream` before sending a direct message to that
    exact address. ACS rereads the inbox after a two-second settling period
    and writes one user event. A successful matching result records
    `confirmed`. While a turn runs, the worker withdraws its availability.
-   The next prompt waits for the current result. The process discards model
+   The next prompt waits for the current result. ACS drains late status and
+   tool events between prompts. An unsolicited result stops the worker.
+   The process discards model
    output, so request any reply through ACS.
 4. Defaults are ten inbox turns in four hours, plus the single setup turn.
    Startup has a two-minute limit and an inbox turn has a 30-minute limit.
    The overall deadline (1–86400 seconds) also covers startup and can stop
-   a running turn. The turn budget limits wake prompts, not token spend.
+   a running turn. On shutdown ACS closes the pipes immediately and allows
+   up to three seconds for child exit before killing it. The announcement
+   withdrawal runs concurrently with its own two-second timeout.
+   The turn budget limits wake prompts, not token spend.
    Use a dedicated, minimally privileged profile. Stop the worker before
    opening that conversation elsewhere.
 
@@ -72,7 +82,9 @@ socket path from `CLAUDE_CODE_MESSAGING_SOCKET`. It never scans the session
 registry or sends a messaging token. A missing or unusable socket falls back
 to the usual exit-2 wake. After writing one complete line, the watcher exits
 successfully without a second wake. The host can hold or refuse the message.
-There is no delivery acknowledgment. A held notice can leave the window
+A completed write advances the watch mark with no acknowledgment, retry
+or `asyncRewake` fallback if the host drops the frame. Use the default hook
+when this trade-off is unacceptable. A held notice can leave the window
 without another watcher until the next Stop hook. Unset the variable to
 restore the standard transport.
 

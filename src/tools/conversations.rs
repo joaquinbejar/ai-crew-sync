@@ -535,8 +535,8 @@ impl Bus {
 
     #[tool(
         description = "What is waiting for this window, and where. `undelivered` is the \
-                       authoritative count. Compare `pending_fingerprint` for changes at \
-                       equal counts within this window. It is an optional hint. Broker numbers \
+                       authoritative count. Compare each conversation in `pending_heads` \
+                       within this window for arrivals even when the count falls. Broker numbers \
                        are a cache and may lag or be missing. A missing consumer is not an \
                        empty inbox."
     )]

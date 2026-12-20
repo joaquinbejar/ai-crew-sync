@@ -809,6 +809,9 @@ pub struct InboxBatch {
     pub note: Option<String>,
 }
 
+/// Highest pending sequence in each visible conversation of this window.
+pub type PendingHeads = std::collections::BTreeMap<String, i64>;
+
 /// What one window's inbox holds. The two sides are reported separately on
 /// purpose: they answer different questions, and averaging them would hide
 /// exactly the case worth seeing.
@@ -822,6 +825,8 @@ pub struct InboxState {
     /// Compare only for equality within this window. Never a receipt or cursor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_fingerprint: Option<String>,
+    /// Compare only within the same conversation. Empty after all deliveries.
+    pub pending_heads: PendingHeads,
     /// References handed to a process that has not confirmed them. A
     /// non-zero number here after a crash is expected: they are offered
     /// again.

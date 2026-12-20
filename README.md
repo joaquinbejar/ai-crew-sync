@@ -591,8 +591,9 @@ tool"). What was verified with `agy` 1.4.3:
 **Waking a managed Antigravity conversation (0.8.0).** From your project
 directory, run `ai-crew-sync context agy-wake --max-turns 5 --max-secs 3600`.
 A new headless conversation spends one setup turn binding its authenticated
-proxy, then waits for direct messages and conversation inbox updates. Send
-work to the `agy-stream` address shown by `list_sessions`. The defaults are
+proxy, then records the current inbox so older messages do not spend a wake
+turn. Wait for `list_sessions` to show `agy-stream` before sending new work
+to that address. The defaults are
 ten wake prompts and four hours. Manually opened terminals stay independent.
 See [session wakeups](docs/adapters/session-wake.md) for permissions, limits,
 the experimental Claude socket and Codex recovery.
@@ -1813,6 +1814,7 @@ answer different questions:
 | Field | What it is |
 |---|---|
 | `undelivered` | The authority: messages addressed to this window that nobody has confirmed holding. |
+| `pending_heads` | Highest pending sequence per visible conversation. A newer sequence triggers a wake even if deliveries reduce the total count. |
 | `pending_fingerprint` | Optional hint for a nonempty inbox. A changed value at the same count can wake a window when a new message replaces one just delivered. Compare only within this window. |
 | `handed_out_unconfirmed` | References given to a process that never confirmed. After a crash this is expected; they are offered again. |
 | `broker_pending` / `broker_awaiting_ack` | A cache. It may lag. |

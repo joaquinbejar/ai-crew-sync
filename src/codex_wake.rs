@@ -37,7 +37,7 @@ use serde_json::json;
 use crate::{
     codex::{AppServer, thread_status},
     context::{self, Binding},
-    hook::{self, Reading, WatchState},
+    hook::{self, WatchState},
 };
 
 /// The label the adapter announces as the window's wake mechanism.
@@ -322,7 +322,7 @@ async fn watch(
                     hook::pending_for_window(&binding).await.unwrap_or(reading)
                 }
             };
-            mark = primed(token, reading);
+            mark = hook::primed(token, reading);
             save_mark(config_dir, path, token, &mark)?;
         } else {
             let (wake, next) = hook::watch_step(&mark, reading);
@@ -401,17 +401,6 @@ async fn watch(
 
 fn write_state(path: &Path, state: &AdapterState) -> anyhow::Result<()> {
     context::write_binding_file(path, &serde_json::to_string(state)?)
-}
-
-fn primed(token: &str, reading: Reading) -> WatchState {
-    WatchState {
-        token: token.to_owned(),
-        direct: reading.direct,
-        newest_direct: reading.newest_direct,
-        inbox: reading.inbox.unwrap_or(0),
-        pending_fingerprint: reading.pending_fingerprint,
-        primed: true,
-    }
 }
 
 fn save_mark(config_dir: &Path, path: &Path, token: &str, mark: &WatchState) -> anyhow::Result<()> {
@@ -503,6 +492,14 @@ async fn deliver(
     Some(Delivery::Failed(last))
 }
 
+fn wake_id(mark: &WatchState) -> String {
+    let base = format!("acs-wake-{}-{}", mark.newest_direct, mark.inbox);
+    match &mark.pending_fingerprint {
+        Some(fingerprint) => format!("{base}-{fingerprint}"),
+        None => base,
+    }
+}
+
 /// Only return an error when another attempt is safe. A timeout after
 /// submission is terminal because the turn might already be running.
 async fn start_turn(
@@ -556,9 +553,7 @@ async fn start_turn(
                 "input": [{"type": "text", "text": hook::wake_text(direct, inbox)}],
                 // Names the news this turn is for, so it can be told apart
                 // in the thread's history.
-                "clientUserMessageId": format!(
-                    "acs-wake-{}-{}", mark.newest_direct, mark.inbox
-                ),
+                "clientUserMessageId": wake_id(mark),
             }),
         )
         .await;
@@ -626,23 +621,39 @@ async fn wait_until_idle(app: &mut AppServer, thread: &str) -> anyhow::Result<()
         if left.is_zero() {
             bail!("the Codex thread stayed busy for {}s", QUEUE_MAX.as_secs());
         }
-        match app.next_notification(left.min(POLL_EVERY)).await? {
-            Some(n)
-                if n["method"] == "thread/status/changed" && n["params"]["threadId"] == thread =>
-            {
-                if thread_status(&n["params"]) == Some("idle") {
-                    return Ok(());
-                }
-            }
-            Some(_) => {}
-            None => {
-                let read = app
-                    .request("thread/read", json!({"threadId": thread}))
-                    .await?;
-                if thread_status(&read["thread"]) == Some("idle") {
-                    return Ok(());
-                }
-            }
+        if let Some(n) = app.next_notification(left.min(POLL_EVERY)).await?
+            && !(n["method"] == "thread/status/changed"
+                && n["params"]["threadId"] == thread
+                && thread_status(&n["params"]) == Some("idle"))
+        {
+            continue;
         }
+        // Notifications can predate the last read, especially during resume.
+        // Use them only to trigger a fresh, authoritative status check.
+        let read = app
+            .request("thread/read", json!({"threadId": thread}))
+            .await?;
+        match thread_status(&read["thread"]) {
+            Some("idle") => return Ok(()),
+            Some("active") => {}
+            _ => bail!("lost the Codex thread while waiting for idle"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn same_count_replacements_get_distinct_turn_ids() {
+        let mut mark = WatchState {
+            inbox: 2,
+            ..WatchState::default()
+        };
+        assert_eq!(wake_id(&mark), "acs-wake-0-2");
+        mark.pending_fingerprint = Some("133".into());
+        let first = wake_id(&mark);
+        mark.pending_fingerprint = Some("134".into());
+        assert_ne!(wake_id(&mark), first);
     }
 }

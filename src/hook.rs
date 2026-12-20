@@ -29,6 +29,7 @@ use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
 use crate::context::{self, Binding};
+use crate::model::PendingHeads;
 
 /// Lifecycle events this helper knows. Anything else is a caller mistake
 /// worth naming rather than a silent success.
@@ -400,6 +401,8 @@ pub(crate) struct WatchState {
     pub(crate) inbox: i64,
     #[serde(default)]
     pub(crate) pending_fingerprint: Option<String>,
+    #[serde(default)]
+    pub(crate) pending_heads: Option<PendingHeads>,
     /// False until a watcher has read the counts once. A record written
     /// only to claim the window holds zeros that were never observed, and
     /// must not read as "nothing waiting": the next watcher would wake the
@@ -417,6 +420,7 @@ pub(crate) struct Reading {
     /// figure stands rather than a zero nobody observed.
     pub(crate) inbox: Option<i64>,
     pub(crate) pending_fingerprint: Option<String>,
+    pub(crate) pending_heads: Option<PendingHeads>,
 }
 
 fn watch_path(config_dir: &Path, binding_id: &str) -> std::path::PathBuf {
@@ -461,7 +465,10 @@ pub(crate) async fn pending_for_window(binding: &Binding) -> anyhow::Result<Read
         .as_ref()
         .and_then(|v| v["pending_fingerprint"].as_str())
         .map(str::to_owned);
+    let pending_heads =
+        status.and_then(|mut v| serde_json::from_value(v.get_mut("pending_heads")?.take()).ok());
     Ok(Reading {
+        pending_heads,
         direct,
         newest_direct,
         pending_fingerprint,
@@ -490,11 +497,23 @@ pub(crate) fn wake_text(direct: i64, inbox: i64) -> String {
     )
 }
 
+/// Establish a baseline before announcing a fresh watcher.
+pub(crate) fn primed(token: &str, reading: Reading) -> WatchState {
+    WatchState {
+        token: token.to_owned(),
+        direct: reading.direct,
+        newest_direct: reading.newest_direct,
+        inbox: reading.inbox.unwrap_or(0),
+        pending_fingerprint: reading.pending_fingerprint,
+        pending_heads: reading.pending_heads,
+        primed: true,
+    }
+}
+
 /// Decide from a reading whether to wake, and the new mark. A direct
 /// message newer than the last one seen, while something is unread, is
-/// news; so is an inbox count above the mark. A count below the mark means
-/// the window read something, so the mark comes down and the next arrival
-/// counts again. The same unread messages never wake a window twice.
+/// news. An advancing conversation sequence also counts as news even if
+/// deliveries reduced the total. The same pending set never wakes twice.
 pub(crate) fn watch_step(seen: &WatchState, reading: Reading) -> (bool, WatchState) {
     let inbox = reading.inbox.unwrap_or(seen.inbox);
     // A decrease alone is a delivery, not news. Old servers and marks
@@ -503,6 +522,14 @@ pub(crate) fn watch_step(seen: &WatchState, reading: Reading) -> (bool, WatchSta
         None => seen.pending_fingerprint.clone(),
         Some(_) => reading.pending_fingerprint,
     };
+    // A burst of deliveries can hide a new arrival even when the total
+    // drops. A smaller sequence alone means the newest item was delivered.
+    let pending_heads = match reading.inbox {
+        None => seen.pending_heads.clone(),
+        Some(_) => reading.pending_heads,
+    };
+    let advanced = matches!((&seen.pending_heads, &pending_heads),
+        (Some(old), Some(new)) if new.iter().any(|(id, seq)| old.get(id).is_none_or(|prior| seq > prior)));
     let replaced = inbox > 0
         && inbox == seen.inbox
         && matches!(
@@ -511,6 +538,7 @@ pub(crate) fn watch_step(seen: &WatchState, reading: Reading) -> (bool, WatchSta
         );
     let wake = (reading.direct > 0 && reading.newest_direct > seen.newest_direct)
         || inbox > seen.inbox
+        || advanced
         || replaced;
     (
         wake,
@@ -520,6 +548,7 @@ pub(crate) fn watch_step(seen: &WatchState, reading: Reading) -> (bool, WatchSta
             newest_direct: reading.newest_direct.max(seen.newest_direct),
             inbox,
             pending_fingerprint,
+            pending_heads,
             primed: true,
         },
     )
@@ -622,17 +651,7 @@ pub async fn watch(
             Ok(reading) => {
                 let (wake, next) = match &seen {
                     Some(s) => watch_step(s, reading),
-                    None => (
-                        false,
-                        WatchState {
-                            token: token.clone(),
-                            direct: reading.direct,
-                            newest_direct: reading.newest_direct,
-                            inbox: reading.inbox.unwrap_or(0),
-                            pending_fingerprint: reading.pending_fingerprint,
-                            primed: true,
-                        },
-                    ),
+                    None => (false, primed(&token, reading)),
                 };
                 let still_owner = context::with_config_lock(config_dir, || {
                     if read_watch_state(&path).is_some_and(|s| s.token == token) {
@@ -831,6 +850,7 @@ mod tests {
             newest_direct: 0,
             inbox,
             pending_fingerprint: value.map(str::to_owned),
+            pending_heads: None,
         };
         let old: WatchState =
             serde_json::from_str(r#"{"token":"test","direct":0,"inbox":2,"primed":true}"#).unwrap();
@@ -843,6 +863,24 @@ mod tests {
         assert!(!watch_step(&replaced, read(Some(2), Some("b"))).0);
         assert!(!watch_step(&replaced, read(Some(1), Some("c"))).0);
         assert!(!watch_step(&replaced, read(Some(2), None)).0);
+    }
+
+    #[test]
+    fn arrivals_survive_a_net_decrease_but_deliveries_alone_do_not_wake() {
+        let read = |count, heads: &[(&str, i64)]| Reading {
+            direct: 0,
+            newest_direct: 0,
+            inbox: Some(count),
+            pending_fingerprint: None,
+            pending_heads: Some(heads.iter().map(|(k, v)| (k.to_string(), *v)).collect()),
+        };
+        let before = primed("test", read(3, &[("a", 900), ("b", 3)]));
+        assert!(!watch_step(&before, read(2, &[("a", 899), ("b", 3)])).0);
+        let (wake, after) = watch_step(&before, read(2, &[("a", 899), ("b", 4)]));
+        assert!(wake);
+        assert!(!watch_step(&after, read(2, &[("a", 899), ("b", 4)])).0);
+        assert!(watch_step(&after, read(1, &[("c", 1)])).0);
+        assert!(!watch_step(&after, read(0, &[])).0);
     }
 
     #[test]

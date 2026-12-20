@@ -853,11 +853,17 @@ pub async fn state(
     crate::store::conversations::require_capability(pool, auth).await?;
     crate::store::sessions::require_window(pool, auth).await?;
     let key = caller_key(auth);
-    // A replacement may leave the count unchanged. Fold only the visible
-    // IDs in the same snapshot. The sum is order independent, constant
-    // space and returned as text so JSON clients retain every digit.
-    let (undelivered, pending_fingerprint): (i64, Option<String>) = sqlx::query_as(
-        "SELECT count(*), sum(hashtextextended(m.id::text, 0))::text
+    // IDs are random UUIDs. Sequence numbers are ordered only within a
+    // conversation. Aggregate the same visible rows once for all three hints.
+    type Snapshot = (
+        i64,
+        Option<String>,
+        sqlx::types::Json<crate::model::PendingHeads>,
+    );
+    let (undelivered, pending_fingerprint, heads): Snapshot = sqlx::query_as(
+        "WITH pending AS (
+         SELECT m.conversation_id, max(m.seq) AS head, count(*) AS n,
+                sum(hashtextextended(m.id::text, 0)) AS fingerprint
            FROM message_receipts r
            JOIN conversation_memberships cm ON cm.id = r.membership_id
            JOIN conversation_messages m ON m.id = r.message_id
@@ -866,7 +872,11 @@ pub async fn state(
             AND r.delivered_at IS NULL AND m.deleted_at IS NULL
             AND (c.visibility <> 'project' OR EXISTS (
                     SELECT 1 FROM project_agent_access a
-                     WHERE a.project_id = c.project_id AND a.agent_id = cm.agent_id))",
+                     WHERE a.project_id = c.project_id AND a.agent_id = cm.agent_id))
+          GROUP BY m.conversation_id)
+         SELECT coalesce(sum(n), 0)::bigint, sum(fingerprint)::text,
+                coalesce(jsonb_object_agg(conversation_id, head), '{}'::jsonb)
+           FROM pending",
     )
     .bind(auth.agent_id)
     .bind(&auth.session)
@@ -891,6 +901,7 @@ pub async fn state(
         },
         undelivered,
         pending_fingerprint,
+        pending_heads: heads.0,
         handed_out_unconfirmed: unconfirmed,
         broker_pending: broker.as_ref().map(|b| b.pending as i64),
         broker_awaiting_ack: broker.as_ref().map(|b| b.awaiting_ack as i64),

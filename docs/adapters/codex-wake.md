@@ -27,8 +27,10 @@ directory). The credential never appears in argv, logs, the app-server
 connection or the model's context. A closed window ends the adapter.
 
 **What wakes the thread.** A direct message to the window newer than the
-last one it woke for, more undelivered conversation messages, or a changed
-pending fingerprint at the same nonzero count. On the first run for a thread, what was already waiting does
+last one it woke for, a larger inbox, a new pending sequence in any visible
+conversation even as the count falls, or a changed fingerprint at the same
+nonzero count. The fingerprint also distinguishes turn IDs when counts match.
+On the first run for a thread, what was already waiting does
 not wake it. A restarted adapter continues from the mark the previous one
 saved, so news that arrived while no adapter was running does wake the
 thread once. Messages that arrive together (within two seconds) wake it
@@ -45,7 +47,8 @@ agents, not from the user.
   queued until the thread is idle, for up to 30 minutes, and never steered
   into the running turn. The adapter then reads the inbox again; if that
   turn already read the news, it starts no turn.
-- If the thread is not loaded, it is resumed first.
+- If the thread is not loaded, it is resumed first. Every idle notification
+  triggers another status read because queued events can predate the resume reply.
 - If the thread is in an error state, the attempt fails.
 
 There is still a race: a human could start a turn between the adapter's

@@ -26,6 +26,8 @@ const START: &str = "Call only the ai-crew-sync session_status tool once to bind
 struct Stream {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    // read_until is cancellation safe if the caller retains the partial line.
+    line: Vec<u8>,
 }
 
 impl Stream {
@@ -41,23 +43,22 @@ impl Stream {
     // private text, so never log the line or forward a parser diagnostic.
     async fn result(&mut self, expected: Option<Uuid>) -> anyhow::Result<Uuid> {
         let mut id = expected;
-        let mut line = Vec::new();
         loop {
-            line.clear();
             let n = (&mut self.output)
-                .take(MAX_EVENT + 1)
-                .read_until(b'\n', &mut line)
+                .take(MAX_EVENT + 1 - self.line.len() as u64)
+                .read_until(b'\n', &mut self.line)
                 .await?;
             ensure!(
                 n != 0,
                 "agy closed its stream before a result. Check agy login and plugin setup"
             );
             ensure!(
-                n as u64 <= MAX_EVENT && line.ends_with(b"\n"),
+                self.line.len() as u64 <= MAX_EVENT && self.line.ends_with(b"\n"),
                 "invalid or oversized agy event"
             );
-            let event: Value = serde_json::from_slice(&line)
+            let event: Value = serde_json::from_slice(&self.line)
                 .map_err(|_| anyhow::anyhow!("invalid agy JSON event"))?;
+            self.line.clear();
             id = observe(&event, id)?;
             if event["event"] == "result" {
                 ensure!(
@@ -139,28 +140,15 @@ async fn heartbeat(binding: &Binding, fields: Value) {
     }
 }
 
-async fn serve(
+async fn next_wake(
     dir: &Path,
-    id: Uuid,
+    key: &str,
     b: &Binding,
-    stream: &mut Stream,
-    max_turns: u32,
+    mark: &mut WatchState,
     owner: &str,
 ) -> anyhow::Result<()> {
-    let key = id.to_string();
-    // Fresh conversation only. Include anything that arrived during bootstrap.
-    let mut mark = WatchState::default();
-    let mut remaining = max_turns;
     loop {
-        check_owner(dir, &key, b)?;
-        heartbeat(
-            b,
-            json!({
-                "refresh_only": true, "wake": WAKE_LABEL,
-                "wake_ttl_seconds": 180, "wake_token": owner
-            }),
-        )
-        .await;
+        check_owner(dir, key, b)?;
         let reading = match hook::pending_for_window(b).await {
             Ok(r) => r,
             Err(_) => {
@@ -169,8 +157,24 @@ async fn serve(
                 continue;
             }
         };
-        let (wake, next) = hook::watch_step(&mark, reading);
-        mark = next;
+        let wake = if mark.primed {
+            let (wake, next) = hook::watch_step(mark, reading);
+            *mark = next;
+            wake
+        } else {
+            // A new conversation can inherit unread, agent-wide history.
+            // Take the baseline before other agents see this worker as ready.
+            *mark = hook::primed(owner, reading);
+            false
+        };
+        heartbeat(
+            b,
+            json!({
+                "refresh_only": true, "wake": WAKE_LABEL,
+                "wake_ttl_seconds": 180, "wake_token": owner
+            }),
+        )
+        .await;
         if !wake {
             let start = Instant::now();
             let wait = hook::call_as_window(
@@ -189,12 +193,37 @@ async fn serve(
         // Coalesce a burst. Recheck the window after every long wait.
         sleep(Duration::from_secs(2)).await;
         if let Ok(now) = hook::pending_for_window(b).await {
-            mark = hook::watch_step(&mark, now).1;
+            *mark = hook::watch_step(mark, now).1;
         }
         if mark.direct == 0 && mark.inbox == 0 {
             continue;
         }
-        check_owner(dir, &key, b)?;
+        return check_owner(dir, key, b);
+    }
+}
+
+async fn serve(
+    dir: &Path,
+    id: Uuid,
+    b: &Binding,
+    stream: &mut Stream,
+    max_turns: u32,
+    owner: &str,
+) -> anyhow::Result<()> {
+    let key = id.to_string();
+    let mut mark = WatchState::default();
+    let mut remaining = max_turns;
+    loop {
+        // Drain late status and tool events while waiting on the bus.
+        // An unsolicited result must never confirm the next prompt.
+        tokio::select! {
+            biased;
+            idle = stream.result(Some(id)) => {
+                idle?;
+                bail!("unexpected agy result while idle");
+            }
+            ready = next_wake(dir, &key, b, &mut mark, owner) => ready?,
+        }
         let text = hook::wake_text(mark.direct, mark.inbox);
         if stream.send(&text).await.is_err() {
             heartbeat(b, json!({"refresh_only":true,"wake_result":"failed"})).await;
@@ -243,6 +272,7 @@ pub async fn run(dir: &Path, max_secs: u64, max_turns: u32) -> anyhow::Result<()
         .spawn()
         .context("could not launch agy. Install Antigravity CLI on PATH")?;
     let mut stream = Stream {
+        line: Vec::new(),
         input: child.stdin.take().context("missing agy stdin")?,
         output: BufReader::new(child.stdout.take().context("missing agy stdout")?),
     };
@@ -261,17 +291,27 @@ pub async fn run(dir: &Path, max_secs: u64, max_turns: u32) -> anyhow::Result<()
         _ = sleep(Duration::from_secs(max_secs)) => Ok(()),
         _ = crate::codex_wake::stop_signal() => Ok(()),
     };
-    if let Some(b) = binding {
-        heartbeat(
-            &b,
-            json!({"refresh_only":true,"wake":"","wake_token":owner}),
-        )
-        .await;
-    }
+    // Stop supplying work immediately, even when the bus is unreachable.
     drop(stream);
-    if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
-        child.kill().await.context("could not stop agy")?;
-    }
+    let shutdown = async {
+        if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
+            child.kill().await.context("could not stop agy")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let withdraw = async {
+        if let Some(b) = binding {
+            let clear = heartbeat(
+                &b,
+                json!({"refresh_only":true,"wake":"","wake_token":owner}),
+            );
+            if timeout(Duration::from_secs(2), clear).await.is_err() {
+                tracing::warn!("agy announcement withdrawal timed out, using expiry");
+            }
+        }
+    };
+    let (stopped, ()) = tokio::join!(shutdown, withdraw);
+    stopped?;
     result
 }
 

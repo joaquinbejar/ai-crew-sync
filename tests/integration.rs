@@ -10182,6 +10182,7 @@ async fn each_recipient_holds_its_own_durable_inbox() {
     // Each window takes its own, and only its own.
     let pending = call(&review, "conversation_inbox_status", json!({})).await;
     assert!(pending["pending_fingerprint"].is_string());
+    assert_eq!(pending["pending_heads"], json!({ (cid.clone()): 1 }));
     let first = call(&review, "fetch_conversation_inbox", json!({})).await;
     assert_eq!(first["references"].as_array().unwrap().len(), 1);
     assert_eq!(first["from_broker"], 1);
@@ -10219,6 +10220,7 @@ async fn each_recipient_holds_its_own_durable_inbox() {
     let cleared = call(&review, "conversation_inbox_status", json!({})).await;
     assert_eq!(cleared["undelivered"], 0);
     assert!(cleared.get("pending_fingerprint").is_none());
+    assert_eq!(cleared["pending_heads"], json!({}));
     let delivered = |receipts: &Value, address: &str| -> bool {
         receipts["receipts"]
             .as_array()
@@ -13710,6 +13712,7 @@ async fn audit_project_revocation_closes_an_active_members_access() {
     let status = call(&bob, "conversation_inbox_status", json!({})).await;
     assert_eq!(status["undelivered"], 0, "{status}");
     assert!(status.get("pending_fingerprint").is_none());
+    assert_eq!(status["pending_heads"], json!({}));
 
     // A pending invitation cannot be accepted after the revocation.
     let err = call_expect_error(&dave, "join_conversation", json!({"conversation_id": cid})).await;
@@ -18137,7 +18140,15 @@ impl FakeCodex {
                     }
                     "thread/resume" => {
                         st.resumed += 1;
-                        st.status = "idle".into();
+                        st.status = if st.idle_after.is_some() {
+                            // A second client starts work while resume's earlier
+                            // idle notification is still queued on this connection.
+                            let _ = tx.send(json!({"method":"thread/status/changed",
+                                "params":{"threadId":st.thread,"status":{"type":"idle"}}}));
+                            "active".into()
+                        } else {
+                            "idle".into()
+                        };
                         json!({"id": id, "result": {"thread": {"id": st.thread}}})
                     }
                     "turn/start" => {
@@ -18351,7 +18362,7 @@ async fn the_codex_adapter_wakes_an_idle_thread_for_news_only() {
     assert!(eventually(5, || codex.state.lock().unwrap().status == "idle").await);
     {
         let mut st = codex.state.lock().unwrap();
-        st.status = "active".into();
+        st.status = "notLoaded".into();
         st.idle_after = Some(std::time::Duration::from_millis(1500));
     }
     dm("and another thing").await;
@@ -18359,6 +18370,7 @@ async fn the_codex_adapter_wakes_an_idle_thread_for_news_only() {
         eventually(30, || codex.turns().len() == 3).await,
         "no wake after idle"
     );
+    assert_eq!(codex.state.lock().unwrap().resumed, 1);
     assert_eq!(codex.state.lock().unwrap().started_while_active, 0);
 
     // Stopped with SIGTERM, it releases the thread and withdraws its
@@ -19107,6 +19119,12 @@ async fn agy_worker_wakes_only_its_window_and_keeps_bodies_private() {
     let h = require_db!("t_ag_wake");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
     let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
+    call(
+        &marta,
+        "post_message",
+        json!({"to":"joaquin","body":"private history"}),
+    )
+    .await;
     let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
     std::fs::write(dir.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
     let id = Uuid::new_v4().to_string();
@@ -19126,6 +19144,13 @@ reply() {
     printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"private response"}}\n' "$TEST_ID"
 }
 reply
+# More than a pipe buffer of late status events, before any wake prompt.
+i=0
+while [ "$i" -lt 4096 ]; do
+    printf '{"event":"status","text":"private status"}\n'
+    i=$((i + 1))
+done
+touch drained
 while IFS= read -r msg; do
     printf '%s\n' "$msg" >> prompts
     reply
@@ -19163,6 +19188,9 @@ done
         session_entry(&marta, address).await["attention"]["wake"],
         "agy-stream"
     );
+    assert!(eventually(5, || dir.join("drained").exists()).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(prompts().lines().count(), 1, "woke for agent history");
     call(
         &marta,
         "post_message",
@@ -19189,7 +19217,7 @@ done
     assert_eq!(sent.lines().count(), 3);
     assert!(
         sent.contains("session_status")
-            && sent.contains("2 unread direct message")
+            && sent.contains("3 unread direct message")
             && !sent.contains("private")
     );
     let entry = session_entry(&marta, address).await;
@@ -19199,6 +19227,60 @@ done
     let _ = marta.cancel().await;
     let _ = std::fs::remove_dir_all(&dir);
     h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_deadline_closes_input_even_when_the_bus_never_replies() {
+    use ai_crew_sync::context::{binding_path, write_binding_file};
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    // Listen without serving either the inbox read or the final withdrawal.
+    let bus = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", bus.local_addr().unwrap());
+    let dir = proxy_config_dir(&url, &[]);
+    let id = Uuid::new_v4().to_string();
+    write_binding_file(
+        &binding_path(&dir, &id),
+        &json!({
+            "mcp_url":url, "binding":"antigravity", "session_id":Uuid::new_v4(),
+            "session_token":"fixture", "epoch":1, "session":"test"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let exe = dir.join("agy");
+    std::fs::write(
+        &exe,
+        r#"#!/bin/sh
+set -eu
+IFS= read -r init
+printf '{"event":"init","conversation_id":"%s"}\n' "$TEST_ID"
+printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS"}}\n' "$TEST_ID"
+while IFS= read -r line; do :; done
+touch closed
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_ai-crew-sync"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("BUS_CONFIG_DIR", &dir)
+        .env("TEST_ID", &id)
+        .current_dir(&dir)
+        .args(["context", "agy-wake", "--max-secs", "2"])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(eventually(4, || dir.join("closed").exists()).await);
+    let status = tokio::time::timeout(Duration::from_secs(4), worker.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap()
+        .status;
+    assert!(status.success());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
