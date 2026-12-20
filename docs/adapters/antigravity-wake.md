@@ -4,8 +4,11 @@ Status: **experimental, and not part of the binary.** Antigravity has no
 background hooks, so a message addressed to an idle conversation waits until
 something starts a turn (`attention.wake: unknown`, see
 [host-integration.md](../acceptance/host-integration.md)). Codex has an opt-in
-adapter for the same gap ([codex-wake.md](codex-wake.md)). There is no
-Antigravity counterpart in `ai-crew-sync`. This page describes the pattern a
+adapter for the same gap ([codex-wake.md](codex-wake.md)). This page covers
+waking a conversation without anything from `ai-crew-sync` beyond its client;
+a built in worker (`ai-crew-sync context agy-wake`) is proposed in
+[#275](https://github.com/joaquinbejar/ai-crew-sync/pull/275), and once it
+ships it is the supported path. This page describes the pattern a
 local helper can use, what was checked, and what was not, so nobody has to
 rediscover it. It was discussed in
 [#263](https://github.com/joaquinbejar/ai-crew-sync/issues/263), which closed
