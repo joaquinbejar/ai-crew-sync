@@ -29,6 +29,7 @@ use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
 use crate::context::{self, Binding};
+use crate::model::PendingHeads;
 
 /// Lifecycle events this helper knows. Anything else is a caller mistake
 /// worth naming rather than a silent success.
@@ -358,7 +359,7 @@ async fn session_start_context(binding: &Binding, digest_hours: i64) -> anyhow::
         ));
     }
     lines.push(
-        "- Nothing is pushed into an idle turn: call read_messages or wait_for_updates to \
+        "- Check attention.wake in list_sessions. Call read_messages or wait_for_updates to \
          receive what teammates sent. Claim shared work with claim_task before starting it."
             .to_owned(),
     );
@@ -398,6 +399,10 @@ pub(crate) struct WatchState {
     pub(crate) newest_direct: i64,
     /// Conversation messages addressed to this window and not yet delivered.
     pub(crate) inbox: i64,
+    #[serde(default)]
+    pub(crate) pending_fingerprint: Option<String>,
+    #[serde(default)]
+    pub(crate) pending_heads: Option<PendingHeads>,
     /// False until a watcher has read the counts once. A record written
     /// only to claim the window holds zeros that were never observed, and
     /// must not read as "nothing waiting": the next watcher would wake the
@@ -407,13 +412,15 @@ pub(crate) struct WatchState {
 }
 
 /// One reading of what is waiting for the window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reading {
     pub(crate) direct: i64,
     pub(crate) newest_direct: i64,
     /// `None` when the inbox could not be read this time; the last known
     /// figure stands rather than a zero nobody observed.
     pub(crate) inbox: Option<i64>,
+    pub(crate) pending_fingerprint: Option<String>,
+    pub(crate) pending_heads: Option<PendingHeads>,
 }
 
 fn watch_path(config_dir: &Path, binding_id: &str) -> std::path::PathBuf {
@@ -434,27 +441,49 @@ fn write_watch_state(path: &Path, state: &WatchState) -> anyhow::Result<()> {
 /// the window's read cursor.
 pub(crate) async fn pending_for_window(binding: &Binding) -> anyhow::Result<Reading> {
     let who = call_as_window(binding, "whoami", json!({})).await?;
-    let direct = who["unread_direct_messages"].as_i64().unwrap_or(0);
-    let newest = call_as_window(
-        binding,
-        "read_messages",
-        json!({"scope": "inbox", "only_new": false, "limit": 1}),
-    )
-    .await?;
-    let newest_direct = newest["messages"]
-        .as_array()
-        .and_then(|m| m.first())
-        .and_then(|m| m["id"].as_i64())
-        .unwrap_or(0);
+    let direct = who["unread_direct_messages"]
+        .as_i64()
+        .context("missing unread count")?;
+    let newest_direct = if let Some(id) = who["newest_unread_direct_id"].as_i64() {
+        // Both values describe one SQL snapshot. No message bodies needed.
+        id
+    } else if direct == 0 {
+        0
+    } else {
+        // Older buses expose only a count. Bracket the history lookup with
+        // counts and retry later if the inbox changed during the lookup.
+        let newest = call_as_window(
+            binding,
+            "read_messages",
+            json!({"scope": "inbox", "only_new": false, "limit": 1}),
+        )
+        .await?;
+        let after = call_as_window(binding, "whoami", json!({})).await?;
+        anyhow::ensure!(
+            after["unread_direct_messages"].as_i64() == Some(direct),
+            "legacy inbox changed during the read"
+        );
+        newest["messages"][0]["id"]
+            .as_i64()
+            .context("missing latest direct message")?
+    };
     // Opt-in per team: a team without conversations refuses the call, and
     // has no inbox to report. Any failure leaves the figure unknown.
-    let inbox = call_as_window(binding, "conversation_inbox_status", json!({}))
+    let status = call_as_window(binding, "conversation_inbox_status", json!({}))
         .await
-        .ok()
-        .and_then(|v| v["undelivered"].as_i64());
+        .ok();
+    let inbox = status.as_ref().and_then(|v| v["undelivered"].as_i64());
+    let pending_fingerprint = status
+        .as_ref()
+        .and_then(|v| v["pending_fingerprint"].as_str())
+        .map(str::to_owned);
+    let pending_heads =
+        status.and_then(|mut v| serde_json::from_value(v.get_mut("pending_heads")?.take()).ok());
     Ok(Reading {
+        pending_heads,
         direct,
         newest_direct,
+        pending_fingerprint,
         inbox,
     })
 }
@@ -480,15 +509,49 @@ pub(crate) fn wake_text(direct: i64, inbox: i64) -> String {
     )
 }
 
+/// Establish a baseline before announcing a fresh watcher.
+pub(crate) fn primed(token: &str, reading: Reading) -> WatchState {
+    WatchState {
+        token: token.to_owned(),
+        direct: reading.direct,
+        newest_direct: reading.newest_direct,
+        inbox: reading.inbox.unwrap_or(0),
+        pending_fingerprint: reading.pending_fingerprint,
+        pending_heads: reading.pending_heads,
+        primed: true,
+    }
+}
+
 /// Decide from a reading whether to wake, and the new mark. A direct
 /// message newer than the last one seen, while something is unread, is
-/// news; so is an inbox count above the mark. A count below the mark means
-/// the window read something, so the mark comes down and the next arrival
-/// counts again. The same unread messages never wake a window twice.
+/// news. An advancing conversation sequence also counts as news even if
+/// deliveries reduced the total. The same pending set never wakes twice.
 pub(crate) fn watch_step(seen: &WatchState, reading: Reading) -> (bool, WatchState) {
     let inbox = reading.inbox.unwrap_or(seen.inbox);
-    let wake =
-        (reading.direct > 0 && reading.newest_direct > seen.newest_direct) || inbox > seen.inbox;
+    // A decrease alone is a delivery, not news. Old servers and marks
+    // have no fingerprint, so the first observation only establishes it.
+    let pending_fingerprint = match reading.inbox {
+        None => seen.pending_fingerprint.clone(),
+        Some(_) => reading.pending_fingerprint,
+    };
+    // A burst of deliveries can hide a new arrival even when the total
+    // drops. A smaller sequence alone means the newest item was delivered.
+    let pending_heads = match reading.inbox {
+        None => seen.pending_heads.clone(),
+        Some(_) => reading.pending_heads,
+    };
+    let advanced = matches!((&seen.pending_heads, &pending_heads),
+        (Some(old), Some(new)) if new.iter().any(|(id, seq)| old.get(id).is_none_or(|prior| seq > prior)));
+    let replaced = inbox > 0
+        && inbox == seen.inbox
+        && matches!(
+            (&seen.pending_fingerprint, &pending_fingerprint),
+            (Some(old), Some(new)) if old != new
+        );
+    let wake = (reading.direct > 0 && reading.newest_direct > seen.newest_direct)
+        || inbox > seen.inbox
+        || advanced
+        || replaced;
     (
         wake,
         WatchState {
@@ -496,6 +559,8 @@ pub(crate) fn watch_step(seen: &WatchState, reading: Reading) -> (bool, WatchSta
             direct: reading.direct,
             newest_direct: reading.newest_direct.max(seen.newest_direct),
             inbox,
+            pending_fingerprint,
+            pending_heads,
             primed: true,
         },
     )
@@ -598,16 +663,7 @@ pub async fn watch(
             Ok(reading) => {
                 let (wake, next) = match &seen {
                     Some(s) => watch_step(s, reading),
-                    None => (
-                        false,
-                        WatchState {
-                            token: token.clone(),
-                            direct: reading.direct,
-                            newest_direct: reading.newest_direct,
-                            inbox: reading.inbox.unwrap_or(0),
-                            primed: true,
-                        },
-                    ),
+                    None => (false, primed(&token, reading)),
                 };
                 let still_owner = context::with_config_lock(config_dir, || {
                     if read_watch_state(&path).is_some_and(|s| s.token == token) {
@@ -624,10 +680,19 @@ pub async fn watch(
                     // This watcher ends here; the next turn's Stop starts
                     // another, which announces itself again. Withdrawn only
                     // while still the owner, or it would erase a successor's.
-                    if owns_watch(config_dir, &path, &token)? {
-                        announce_wake(&binding, None, &token).await;
+                    if !owns_watch(config_dir, &path, &token)? {
+                        return Ok(None);
                     }
-                    return Ok(Some(wake_text(next.direct, next.inbox)));
+                    announce_wake(&binding, None, &token).await;
+                    if !owns_watch(config_dir, &path, &token)? {
+                        return Ok(None);
+                    }
+                    let notice = wake_text(next.direct, next.inbox);
+                    #[cfg(unix)]
+                    if crate::claude_socket::notify(config_dir, binding_id, &notice).await {
+                        return Ok(None);
+                    }
+                    return Ok(Some(notice));
                 }
                 seen = Some(next);
             }
@@ -789,6 +854,46 @@ pub async fn run_as(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_at_equal_count_wakes_once_even_after_an_unavailable_read() {
+        let read = |inbox, value: Option<&str>| Reading {
+            direct: 0,
+            newest_direct: 0,
+            inbox,
+            pending_fingerprint: value.map(str::to_owned),
+            pending_heads: None,
+        };
+        let old: WatchState =
+            serde_json::from_str(r#"{"token":"test","direct":0,"inbox":2,"primed":true}"#).unwrap();
+        let (wake, first) = watch_step(&old, read(Some(2), Some("a")));
+        assert!(!wake);
+        let (wake, retry) = watch_step(&first, read(None, None));
+        assert!(!wake);
+        let (wake, replaced) = watch_step(&retry, read(Some(2), Some("b")));
+        assert!(wake);
+        assert!(!watch_step(&replaced, read(Some(2), Some("b"))).0);
+        assert!(!watch_step(&replaced, read(Some(1), Some("c"))).0);
+        assert!(!watch_step(&replaced, read(Some(2), None)).0);
+    }
+
+    #[test]
+    fn arrivals_survive_a_net_decrease_but_deliveries_alone_do_not_wake() {
+        let read = |count, heads: &[(&str, i64)]| Reading {
+            direct: 0,
+            newest_direct: 0,
+            inbox: Some(count),
+            pending_fingerprint: None,
+            pending_heads: Some(heads.iter().map(|(k, v)| (k.to_string(), *v)).collect()),
+        };
+        let before = primed("test", read(3, &[("a", 900), ("b", 3)]));
+        assert!(!watch_step(&before, read(2, &[("a", 899), ("b", 3)])).0);
+        let (wake, after) = watch_step(&before, read(2, &[("a", 899), ("b", 4)]));
+        assert!(wake);
+        assert!(!watch_step(&after, read(2, &[("a", 899), ("b", 4)])).0);
+        assert!(watch_step(&after, read(1, &[("c", 1)])).0);
+        assert!(!watch_step(&after, read(0, &[])).0);
+    }
 
     #[test]
     fn session_start_answers_in_each_hosts_contract() {

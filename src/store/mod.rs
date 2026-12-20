@@ -143,9 +143,11 @@ pub async fn channel_id_by_name(pool: &PgPool, team_id: Uuid, name: &str) -> Bus
 pub async fn whoami(pool: &PgPool, auth: &AuthCtx) -> BusResult<WhoAmI> {
     // This session's inbox, with this session's cursor: what another window of
     // yours has waiting is not this window's backlog.
-    let (unread,): (i64,) = sqlx::query_as(
+    // One snapshot keeps wake counts and arrival marks consistent even when
+    // a second message lands during the adapter's final settling read.
+    let (unread, newest): (i64, i64) = sqlx::query_as(
         r#"
-        SELECT count(*)
+        SELECT count(*), coalesce(max(m.id), 0)
         FROM messages m
         LEFT JOIN read_cursors c
                ON c.agent_id = $1 AND c.scope = $3
@@ -191,6 +193,7 @@ pub async fn whoami(pool: &PgPool, auth: &AuthCtx) -> BusResult<WhoAmI> {
         session_identity,
         default_channel,
         unread_direct_messages: unread,
+        newest_unread_direct_id: newest,
         open_claimed_tasks: claimed,
     })
 }

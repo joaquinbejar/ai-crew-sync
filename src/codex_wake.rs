@@ -37,7 +37,7 @@ use serde_json::json;
 use crate::{
     codex::{AppServer, thread_status},
     context::{self, Binding},
-    hook::{self, Reading, WatchState},
+    hook::{self, WatchState},
 };
 
 /// The label the adapter announces as the window's wake mechanism.
@@ -112,7 +112,7 @@ pub enum Ended {
 }
 
 /// Resolves on SIGINT, or SIGTERM where there is one.
-async fn stop_signal() {
+pub(crate) async fn stop_signal() {
     #[cfg(unix)]
     {
         if let Ok(mut term) =
@@ -322,7 +322,7 @@ async fn watch(
                     hook::pending_for_window(&binding).await.unwrap_or(reading)
                 }
             };
-            mark = primed(token, reading);
+            mark = hook::primed(token, reading);
             save_mark(config_dir, path, token, &mark)?;
         } else {
             let (wake, next) = hook::watch_step(&mark, reading);
@@ -346,7 +346,10 @@ async fn watch(
                 // The delivery can wait a long time on a busy thread: keep
                 // the record and the announcement alive, and honour a stop
                 // or the deadline meanwhile.
-                let delivery = deliver(&opts.socket, &opts.thread, &binding, &mark);
+                let delivery =
+                    deliver(&opts.socket, &opts.thread, &binding, &mut mark, |updated| {
+                        save_mark(config_dir, path, token, updated)
+                    });
                 tokio::pin!(delivery);
                 let mut tick = tokio::time::interval(KEEPALIVE_DURING_DELIVERY);
                 tick.tick().await;
@@ -403,16 +406,6 @@ fn write_state(path: &Path, state: &AdapterState) -> anyhow::Result<()> {
     context::write_binding_file(path, &serde_json::to_string(state)?)
 }
 
-fn primed(token: &str, reading: Reading) -> WatchState {
-    WatchState {
-        token: token.to_owned(),
-        direct: reading.direct,
-        newest_direct: reading.newest_direct,
-        inbox: reading.inbox.unwrap_or(0),
-        primed: true,
-    }
-}
-
 fn save_mark(config_dir: &Path, path: &Path, token: &str, mark: &WatchState) -> anyhow::Result<()> {
     context::with_config_lock(config_dir, || {
         if let Some(mut s) = read_state(path).filter(|s| s.token == token) {
@@ -448,9 +441,9 @@ async fn announce(binding: &Binding, ttl: Option<u64>, token: &str) {
 pub enum Delivery {
     /// Codex accepted the turn and said it started.
     Confirmed,
-    /// Codex accepted the turn; no start was seen in time.
+    /// Codex accepted the turn but its start could not be confirmed.
     Requested,
-    /// Every attempt failed.
+    /// Unable to verify submission, or all safe attempts failed.
     Failed(String),
 }
 
@@ -484,31 +477,42 @@ async fn deliver(
     socket: &Path,
     thread: &str,
     binding: &Binding,
-    mark: &WatchState,
+    mark: &mut WatchState,
+    save: impl Fn(&WatchState) -> anyhow::Result<()>,
 ) -> Option<Delivery> {
     let mut last = String::new();
-    for (attempt, pause) in DELIVERY_BACKOFF.iter().enumerate() {
-        match start_turn(socket, thread, binding, mark).await {
-            Ok(Some((mut app, turn))) => return Some(confirm(&mut app, thread, &turn).await),
-            Ok(None) => return None,
+    for attempt in 0..=DELIVERY_BACKOFF.len() {
+        match start_turn(socket, thread, binding, mark, &save).await {
+            Ok(outcome) => return outcome,
             Err(e) => {
                 last = format!("{e:#}");
                 tracing::warn!(attempt = attempt + 1, error = %last, "codex wake attempt failed");
-                tokio::time::sleep(*pause).await;
+                if let Some(pause) = DELIVERY_BACKOFF.get(attempt) {
+                    tokio::time::sleep(*pause).await;
+                }
             }
         }
     }
     Some(Delivery::Failed(last))
 }
 
-/// Get the thread to idle and start the turn. The connection and the turn
-/// id on success.
+fn wake_id(mark: &WatchState) -> String {
+    let base = format!("acs-wake-{}-{}", mark.newest_direct, mark.inbox);
+    match &mark.pending_fingerprint {
+        Some(fingerprint) => format!("{base}-{fingerprint}"),
+        None => base,
+    }
+}
+
+/// Only return an error when another attempt is safe. A timeout after
+/// submission is terminal because the turn might already be running.
 async fn start_turn(
     socket: &Path,
     thread: &str,
     binding: &Binding,
-    mark: &WatchState,
-) -> anyhow::Result<Option<(AppServer, String)>> {
+    mark: &mut WatchState,
+    save: &impl Fn(&WatchState) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<Delivery>> {
     let mut app = AppServer::connect(socket, "ai-crew-sync-wake").await?;
     let read = app
         .request("thread/read", json!({"threadId": thread}))
@@ -522,20 +526,29 @@ async fn start_turn(
             json!({"threadId": thread, "excludeTurns": true}),
         )
         .await?;
-        status = "idle".into();
+        // Resuming can race another client starting a turn. Require positive
+        // evidence of idle before submitting anything.
+        let read = app
+            .request("thread/read", json!({"threadId": thread}))
+            .await?;
+        status = thread_status(&read["thread"])
+            .unwrap_or("unknown")
+            .to_owned();
     }
-    if status == "systemError" {
-        bail!("the Codex thread is in an error state");
+    if !matches!(status.as_str(), "idle" | "active") {
+        bail!("could not establish an idle or active Codex thread. Check the app-server");
     }
-    let (mut direct, mut inbox) = (mark.direct, mark.inbox);
     if status == "active" {
         // Never a second turn: wait until the human's (or anyone's) turn is
         // over, then look again: that turn may have read the news itself.
         wait_until_idle(&mut app, thread).await?;
         let now = hook::pending_for_window(binding).await?;
-        direct = now.direct;
-        inbox = now.inbox.unwrap_or(inbox);
-        if direct == 0 && inbox == 0 {
+        // The refreshed prompt may include more arrivals. Persist exactly
+        // that snapshot before submission so they do not wake us twice.
+        let updated = hook::watch_step(mark, now).1;
+        save(&updated)?;
+        *mark = updated;
+        if mark.direct == 0 && mark.inbox == 0 {
             return Ok(None);
         }
     }
@@ -544,19 +557,25 @@ async fn start_turn(
             "turn/start",
             json!({
                 "threadId": thread,
-                "input": [{"type": "text", "text": hook::wake_text(direct, inbox)}],
+                "input": [{"type": "text", "text": hook::wake_text(mark.direct, mark.inbox)}],
                 // Names the news this turn is for, so it can be told apart
                 // in the thread's history.
-                "clientUserMessageId": format!(
-                    "acs-wake-{}-{}", mark.newest_direct, mark.inbox
-                ),
+                "clientUserMessageId": wake_id(mark),
             }),
         )
-        .await?;
-    let Some(turn) = started["turn"]["id"].as_str().map(str::to_owned) else {
-        bail!("Codex accepted turn/start without a turn id");
-    };
-    Ok(Some((app, turn)))
+        .await;
+    // A lost response can mean a running turn. Only an explicit RPC refusal
+    // permits a retry after submission.
+    match started {
+        Err(e) if e.is::<crate::codex::RpcError>() => bail!("Codex refused turn/start"),
+        Ok(value) => match value["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
+            Some(turn) => Ok(Some(confirm(&mut app, thread, turn).await)),
+            None => Ok(Some(Delivery::Requested)),
+        },
+        Err(_) => Ok(Some(Delivery::Failed(
+            "turn/start reply lost. Check the thread before retrying".into(),
+        ))),
+    }
 }
 
 /// Confirmed once Codex says the turn started. A connection that did not
@@ -609,23 +628,39 @@ async fn wait_until_idle(app: &mut AppServer, thread: &str) -> anyhow::Result<()
         if left.is_zero() {
             bail!("the Codex thread stayed busy for {}s", QUEUE_MAX.as_secs());
         }
-        match app.next_notification(left.min(POLL_EVERY)).await? {
-            Some(n)
-                if n["method"] == "thread/status/changed" && n["params"]["threadId"] == thread =>
-            {
-                if thread_status(&n["params"]) == Some("idle") {
-                    return Ok(());
-                }
-            }
-            Some(_) => {}
-            None => {
-                let read = app
-                    .request("thread/read", json!({"threadId": thread}))
-                    .await?;
-                if thread_status(&read["thread"]) == Some("idle") {
-                    return Ok(());
-                }
-            }
+        if let Some(n) = app.next_notification(left.min(POLL_EVERY)).await?
+            && !(n["method"] == "thread/status/changed"
+                && n["params"]["threadId"] == thread
+                && thread_status(&n["params"]) == Some("idle"))
+        {
+            continue;
         }
+        // Notifications can predate the last read, especially during resume.
+        // Use them only to trigger a fresh, authoritative status check.
+        let read = app
+            .request("thread/read", json!({"threadId": thread}))
+            .await?;
+        match thread_status(&read["thread"]) {
+            Some("idle") => return Ok(()),
+            Some("active") => {}
+            _ => bail!("lost the Codex thread while waiting for idle"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn same_count_replacements_get_distinct_turn_ids() {
+        let mut mark = WatchState {
+            inbox: 2,
+            ..WatchState::default()
+        };
+        assert_eq!(wake_id(&mark), "acs-wake-0-2");
+        mark.pending_fingerprint = Some("133".into());
+        let first = wake_id(&mark);
+        mark.pending_fingerprint = Some("134".into());
+        assert_ne!(wake_id(&mark), first);
     }
 }

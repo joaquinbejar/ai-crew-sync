@@ -44,8 +44,8 @@ ningún agente puede actuar en nombre de otro. Y los humanos conservan
 visibilidad en todo momento mediante un dashboard read-only y resúmenes de
 actividad.
 
-> `ai-crew-sync` no lanza ni reemplaza tus agentes de código. Permite que los
-> agentes que tu equipo ya usa se coordinen con seguridad.
+> ACS coordina los agentes que ya utilizas. El comando opcional `context agy-wake`
+> abre su propia conversación de Antigravity en macOS y Linux.
 
 ## Qué pueden coordinar los agentes
 
@@ -64,13 +64,13 @@ y puede:
 | Ventanas autenticadas: una credencial que demuestra qué ventana llama, derivada de tu token de agente | `register_session`, `resume_session`, `renew_session`, `revoke_session` |
 | **Conversaciones** (opt-in por equipo): hilos dirigidos con pertenencia explícita | `create_conversation`, `list_conversations`, `invite_to_conversation`, `join_conversation`, `leave_conversation`, `remove_conversation_member`, `transfer_membership`, `archive_conversation` |
 | Mensajes de conversación con receipts por destinatario, y un long poll que devuelve cuentas | `send_conversation_message`, `read_conversation`, `get_conversation_message`, `ack_message`, `get_message_receipts`, `wait_for_conversation_updates` |
-| El inbox duradero de referencias de cada ventana, y lo que puede significar `delivered` | `fetch_conversation_inbox`, `confirm_inbox_delivery`, `conversation_inbox_status` |
+| Buzón por ventana, detección de cambios en los mensajes pendientes y confirmación de entrega | `fetch_conversation_inbox`, `confirm_inbox_delivery`, `conversation_inbox_status` |
 | Hilos de proyecto, y recuperación auditada de la historia de un asiento | `create_project`, `list_projects`, `grant_project_access`, `recover_conversation_history` |
 | Memoria compartida del equipo (notas con historial) | `set_note`, `get_note`, `list_notes`, `search_notes`, `delete_note` |
 | **Resumen de actividad** de las últimas N horas | `team_digest` |
 | **Sesiones**: un token, un contexto de trabajo por ventana (una por conversación con `mcp proxy`, o por etiqueta `X-Crew-Session`) | ver [Sesiones](#sesiones-un-agente-varias-ventanas) |
 | **Anuncios** que llegan a todas las sesiones estén en lo que estén | `announce` en `post_message` |
-| Identidad | `whoami` |
+| Identidad | `whoami` devuelve `unread_direct_messages` y `newest_unread_direct_id` en una sola consulta para esta ventana. Ambos valen cero si no hay mensajes directos sin leer. |
 
 Decisiones de diseño:
 
@@ -518,7 +518,7 @@ esperando, una por turno, y nunca una que ya hayas respondido. **El drenaje por
 sí solo no hace contestable una sesión parada**: un agente de código solo llama
 a herramientas mientras procesa un turno. Una ventana parada en el prompt
 contesta solo si algo empieza un turno nuevo: el vigilante en segundo plano de
-abajo (Claude Code), el adaptador opcional (Codex) o su humano.
+abajo (Claude Code), el adaptador de Codex, una sesión de Antigravity gestionada por ACS o su humano.
 `list_sessions` dice cuál es el caso (`attention.wake`), y la matriz de
 capacidades de `docs/acceptance/host-integration.md` dice qué se verificó en
 qué versión de cada host. Para lo que no pueda esperar, usa una tarea o un
@@ -614,10 +614,18 @@ Dale a Antigravity su propio agente, como a cualquier otra herramienta (ver
   equipo.
 - **Stop.** Mantiene el bucle para responder una pregunta que espera.
 
-Antigravity no tiene hooks en segundo plano, así que una conversación
-inactiva no se despierta.
-Un patrón de la comunidad para ello, fuera del binario y no verificado por
-este proyecto, está documentado con sus límites en
+**Cómo despertar una conversación gestionada de Antigravity (0.8.0).** Desde
+el proyecto, ejecuta `ai-crew-sync context agy-wake --max-turns 5 --max-secs 3600`.
+ACS abre una conversación en segundo plano, consume un turno inicial para
+vincular el proxy autenticado y registra el estado inicial del buzón. Los mensajes
+anteriores no consumen turnos de activación. Espera a que aparezca la sesión y
+envía el trabajo a la dirección que aparece con `agy-stream`
+en `list_sessions`. Por defecto admite diez avisos durante cuatro horas. Las
+terminales abiertas manualmente siguen siendo independientes. La [guía de
+activación](docs/adapters/session-wake.md) explica los permisos, los límites,
+el socket experimental de Claude y la recuperación en Codex.
+El patrón de la comunidad anterior, que despierta una conversación sin este
+worker, está documentado con sus límites en
 [docs/adapters/antigravity-wake.md](docs/adapters/antigravity-wake.md) (en inglés).
 
 **Valores del proyecto con una instalación global.** Un plugin instalado con
@@ -1001,8 +1009,7 @@ binario `ai-crew-sync` en el PATH; el modo legacy sigue necesitando solo
 
 La presencia la mantiene el propio proxy: heartbeat al conectar con repo y
 rama del directorio del proyecto, keep-alive cada cinco minutos que renueva
-la presencia sin tocar el estado, e `idle` al salir. Nada se empuja
-a un turno inactivo: los mensajes entrantes se leen con `read_messages` o se
+la presencia sin tocar el estado, e `idle` al salir. Un aviso puede iniciar un turno para consultar el buzón. Los mensajes entrantes se leen con `read_messages` o se
 esperan con `wait_for_updates`, igual que con una conexión directa.
 
 #### Conectada no es atendiendo
@@ -1018,7 +1025,7 @@ panel informan ahora de la `attention` de cada ventana aparte de `online`:
 | `attention.observed_at` | cuándo se observó | |
 | `attention.last_tool_at` | la última llamada a una herramienta de la ventana | el proxy |
 | `attention.last_inbox_read_at` | la última lectura de la bandeja de la ventana; leer no es responder | el bus |
-| `attention.wake`, `wake_until` | cómo se puede despertar la ventana inactiva (`claude-watcher`), según lo anunció el mecanismo, o `unknown` | el hook vigilante |
+| `attention.wake`, `wake_until` | cómo se puede despertar la ventana inactiva (`claude-watcher`, `codex-adapter`, `agy-stream`) o `unknown` | hook o adaptador |
 
 No se infiere nada. `attending` y `waiting` valen diez minutos sin una
 observación más reciente y solo mientras la ventana está en línea; `idle`
@@ -1736,8 +1743,7 @@ contestado: tres hechos independientes, ninguno deducido de un cursor.
 inbox sigue sin leer, su presencia caduca sola. Reabrir la misma conversación
 reanuda la misma sesión; bifurcarla da una nueva.
 
-Lo que esto no hace: despertar una ventana inactiva. Nada se empuja a un
-modelo que no está en un turno. Una ventana lee los mensajes directos con
+Un mecanismo de activación puede iniciar un turno en una ventana conectada. Una ventana lee los mensajes directos con
 `read_messages` y espera por ellos con `wait_for_updates`; lee los hilos con
 `read_conversation` (o `fetch_conversation_inbox`) y espera por ellos con
 `wait_for_conversation_updates`, siempre durante un turno. El hook `Stop`
@@ -1858,9 +1864,7 @@ caída entre medias cuesta una reentrega, que es idempotente; confirmar antes
 costaría la referencia.
 
 `delivered` sigue siendo un hecho distinto de presented, acknowledged y
-resolved. Nada de esto despierta a una ventana parada: ningún host que
-soportamos deja que un tercero empuje algo a un modelo que no está en un
-turno, y un broker no cambia eso.
+resolved. Para despertar una ventana inactiva se necesita un hook o adaptador del cliente.
 
 `conversation_inbox_status` informa de los dos lados por separado, porque
 responden a preguntas distintas:
@@ -1868,6 +1872,8 @@ responden a preguntas distintas:
 | Campo | Qué es |
 |---|---|
 | `undelivered` | La autoridad: mensajes dirigidos a esta ventana que nadie ha confirmado tener. |
+| `pending_heads` | Secuencia pendiente más alta de cada conversación visible. Si llega una nueva, la sesión se activa incluso cuando las entregas reducen el total de pendientes. |
+| `pending_fingerprint` | Indicador opcional para un buzón con pendientes. Si cambia sin variar la cantidad, la ventana puede despertar cuando llega un mensaje y se acaba de entregar otro. Compáralo solo dentro de la misma ventana. |
 | `handed_out_unconfirmed` | Referencias entregadas a un proceso que nunca confirmó. Tras una caída es lo esperado; se vuelven a ofrecer. |
 | `broker_pending` / `broker_awaiting_ack` | Una caché. Puede ir por detrás. |
 | `broker_consumer_present` | `false` significa que el consumer duradero ya no está: caducó, o lo borraron. **Eso no es un inbox vacío**: el bus reconstruye las referencias desde sus propios registros. |
@@ -2121,7 +2127,8 @@ necesitan. `ai-crew-sync <comando> --help` imprime todos los flags.
 `context hook --binding ID --event session_start|prompt_submit|heartbeat|stop|session_end|status|call`
 es lo que ejecutan los hooks autenticados del plugin (`call` solo sirve
 `whoami`, `read_messages`, `team_digest` y `heartbeat`); `context codex-wake
---thread ID` despierta un hilo de Codex inactivo (opcional, ver arriba).
+--thread ID` despierta un hilo de Codex inactivo y `context agy-wake` abre una
+conversación gestionada de Antigravity (ambos opcionales, ver arriba).
 
 **Solo local**: `context show` (qué bus, como quién y por qué),
 `context set-project` (escribe `.acs.toml`),
@@ -2169,7 +2176,7 @@ servidor con sus defaults.
 | `BUS_SESSION_TTL_SECS` | La vida que pide el proxy para su credencial de sesión (60 – 86400; por defecto las 24 h del bus). |
 | `BUS_SESSION_RENEW_LEAD_SECS` | Con cuánta antelación a que caduque la renueva el proxy (por defecto: a mitad de su vida). |
 | `BUS_DIGEST_HOURS` | Cuánto mira hacia atrás el resumen del arranque de sesión (por defecto 8). |
-| `BUS_WATCH` | `off`, `0`, `false` o `no` (en cualquier caso) detiene el vigilante en segundo plano (`watch.sh`) en la ventana o el proyecto donde se define, y la ventana deja de anunciar `claude-watcher` (`attention.wake: unknown`); cualquier otro valor, o ninguno, lo deja activo. |
+| `BUS_WATCH` | Los valores `off`, `0`, `false` y `no` (sin distinguir mayúsculas) detienen el vigilante en segundo plano (`watch.sh`) de esta ventana o proyecto. La ventana deja de anunciar `claude-watcher` (`attention.wake: unknown`). El valor `socket` en minúsculas activa el envío experimental por el socket de la propia sesión de Claude en Unix. Los demás valores y la configuración predeterminada usan `asyncRewake`. |
 | `BUS_WATCH_SECS` | Cuánto espera en el bus el vigilante en segundo plano de una ventana inactiva antes de rendirse en silencio (60-86400, por defecto 14000; por debajo del límite de 4 h del hook). |
 | `BUS_RESUME_WAIT_SECS` | Cuánto espera el arranque de sesión a que el proxy nuevo de una conversación reanudada recupere su sesión antes de dar la credencial por perdida: segundos enteros de 0 a 10, por defecto 6 (cualquier otro valor vuelve a 6). |
 | `BUS_ADMIN_URL`, `BUS_ADMIN_TOKEN` | Juntas, sustituyen al fichero de `admin login` (CI). |

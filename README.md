@@ -41,8 +41,8 @@ task does not stay blocked because an agent disappeared. Identity comes from
 each agent's token, so no agent can act on another's behalf. And humans keep
 visibility throughout via a read-only dashboard and activity digests.
 
-> `ai-crew-sync` does not launch or replace your coding agents. It lets the
-> agents your team already uses coordinate safely.
+> ACS works with the agents you already run. The optional `context agy-wake`
+> command launches its own Antigravity conversation on macOS and Linux.
 
 ## What agents can coordinate
 
@@ -60,13 +60,13 @@ Each agent — yours, each teammate's — connects with its own token and can:
 | Authenticated windows: a credential that proves which window is calling, derived from your agent token | `register_session`, `resume_session`, `renew_session`, `revoke_session` |
 | **Conversations** (opt-in per team): addressed threads with explicit membership | `create_conversation`, `list_conversations`, `invite_to_conversation`, `join_conversation`, `leave_conversation`, `remove_conversation_member`, `transfer_membership`, `archive_conversation` |
 | Conversation messages with per-recipient receipts, and a long poll that returns counts | `send_conversation_message`, `read_conversation`, `get_conversation_message`, `ack_message`, `get_message_receipts`, `wait_for_conversation_updates` |
-| Each window's durable inbox of references, and what `delivered` may mean | `fetch_conversation_inbox`, `confirm_inbox_delivery`, `conversation_inbox_status` |
+| Per-window inbox, pending-set change detection and delivery confirmation | `fetch_conversation_inbox`, `confirm_inbox_delivery`, `conversation_inbox_status` |
 | Project threads, and audited recovery of a seat's history | `create_project`, `list_projects`, `grant_project_access`, `recover_conversation_history` |
 | Shared team memory (notes with history) | `set_note`, `get_note`, `list_notes`, `search_notes`, `delete_note` |
 | **Activity digest** of the last N hours | `team_digest` |
 | **Sessions**: one token, one working context per window (one per conversation through `mcp proxy`, or per `X-Crew-Session` label) | see [Sessions](#sessions-one-agent-several-windows) |
 | **Announcements** that reach every session whatever they are focused on | `announce` in `post_message` |
-| Identity | `whoami` |
+| Identity | `whoami` returns `unread_direct_messages` and `newest_unread_direct_id` from a single snapshot of this window. Both are zero when no DMs are unread. |
 
 Design decisions:
 
@@ -499,7 +499,7 @@ it goes quiet — the longest-waiting question first, one per turn, and never on
 you have already replied to. **The drain alone does not make an idle session
 answerable**: a coding agent only calls tools while it is processing a turn.
 A window parked at the prompt answers only if something starts a new turn:
-the background watcher below (Claude Code), the opt-in adapter (Codex), or
+the Claude watcher, the Codex adapter, a managed Antigravity worker, or
 its human. `list_sessions` shows which applies (`attention.wake`), and the
 capability matrix in `docs/acceptance/host-integration.md` says what was
 verified on which host version. For anything that must not wait, use a task
@@ -592,9 +592,17 @@ tool"). What was verified with `agy` 1.4.3:
 - **SessionStart.** It injects the window's identity and the team catch-up.
 - **Stop.** It keeps the loop going to answer a waiting question.
 
-Antigravity has no background hooks, so an idle conversation is not woken.
-A community pattern for it, outside the binary and not verified by this
-project, is documented with its limits in
+**Waking a managed Antigravity conversation (0.8.0).** From your project
+directory, run `ai-crew-sync context agy-wake --max-turns 5 --max-secs 3600`.
+A new headless conversation spends one setup turn binding its authenticated
+proxy, then records the current inbox so older messages do not spend a wake
+turn. Wait for `list_sessions` to show `agy-stream` before sending new work
+to that address. The defaults are
+ten wake prompts and four hours. Manually opened terminals stay independent.
+See [session wakeups](docs/adapters/session-wake.md) for permissions, limits,
+the experimental Claude socket and Codex recovery.
+The older community pattern that wakes a conversation without this
+worker is documented with its limits in
 [docs/adapters/antigravity-wake.md](docs/adapters/antigravity-wake.md).
 
 **Project defaults with a global install.** A plugin installed with
@@ -967,7 +975,7 @@ binary on the PATH; the legacy mode still needs only `curl` and `python3`.
 
 Presence is the proxy's own: a heartbeat on connect with the repo and branch
 of the project directory, a keep-alive every five minutes that renews the
-lease without touching the status, `idle` on exit. Nothing is pushed into an idle turn: incoming messages are read with
+lease without touching the status, `idle` on exit. Wake mechanisms prompt a window to check its inbox. Incoming messages are read with
 `read_messages` or awaited with `wait_for_updates`, as with a direct
 connection.
 
@@ -984,7 +992,7 @@ dashboard now report each window's `attention` apart from `online`:
 | `attention.observed_at` | when that was observed | |
 | `attention.last_tool_at` | the window's last tool call | the proxy |
 | `attention.last_inbox_read_at` | the window's last inbox read; a read is not a reply | the bus |
-| `attention.wake`, `wake_until` | how the window can be woken while idle (`claude-watcher`), as the mechanism announced it, or `unknown` | the watcher hook |
+| `attention.wake`, `wake_until` | how the window can be woken while idle (`claude-watcher`, `codex-adapter`, `agy-stream`), or `unknown` | hook or adapter |
 
 Nothing is inferred. `attending` and `waiting` stand for ten minutes without
 a newer observation and only while the window is online; `idle` stands until
@@ -1686,8 +1694,7 @@ answered — three independent facts, none inferred from a cursor.
 inbox stays unread, its presence ages out on its own. Reopening the same
 conversation resumes the same session; forking gets a new one.
 
-What this does not do: wake an idle window. Nothing is pushed into a model
-that is not in a turn. A window reads direct messages with `read_messages`
+A wake mechanism can start a turn for a connected window. A window reads direct messages with `read_messages`
 and blocks on them with `wait_for_updates`; it reads threads with
 `read_conversation` (or `fetch_conversation_inbox`) and blocks on them with
 `wait_for_conversation_updates` — always during a turn. The `Stop` hook holds
@@ -1806,8 +1813,7 @@ in between costs a redelivery, which is idempotent; confirming first would
 cost the reference itself.
 
 Delivered stays a different fact from presented, acknowledged and resolved.
-Nothing here wakes an idle window: no host we support lets a third party
-push into a model that is not in a turn, and a broker does not change that.
+Waking an idle window requires a separate host hook or adapter.
 
 `conversation_inbox_status` reports both sides separately, because they
 answer different questions:
@@ -1815,6 +1821,8 @@ answer different questions:
 | Field | What it is |
 |---|---|
 | `undelivered` | The authority: messages addressed to this window that nobody has confirmed holding. |
+| `pending_heads` | Highest pending sequence per visible conversation. A newer sequence triggers a wake even if deliveries reduce the total count. |
+| `pending_fingerprint` | Optional hint for a nonempty inbox. A changed value at the same count can wake a window when a new message replaces one just delivered. Compare only within this window. |
 | `handed_out_unconfirmed` | References given to a process that never confirmed. After a crash this is expected; they are offered again. |
 | `broker_pending` / `broker_awaiting_ack` | A cache. It may lag. |
 | `broker_consumer_present` | `false` means the durable consumer is gone — expired, or removed. **That is not an empty inbox**: the bus rebuilds the references from its own records. |
@@ -2062,7 +2070,8 @@ verify` asks the bus who the resolved token really is; `context hook
 --binding ID --event session_start|prompt_submit|heartbeat|stop|session_end|status|call` is
 what the plugin's authenticated hooks run (`call` serves only `whoami`,
 `read_messages`, `team_digest` and `heartbeat`); `context codex-wake
---thread ID` wakes an idle Codex thread (opt-in, see above).
+--thread ID` wakes an idle Codex thread and `context agy-wake` starts a managed
+Antigravity conversation (both opt-in, see above).
 
 **Local only**: `context show` (which bus, as whom, and why), `context
 set-project` (writes `.acs.toml`), `context profile add|list|default|remove`
@@ -2109,7 +2118,7 @@ server's with their defaults.
 | `BUS_SESSION_TTL_SECS` | Lifetime the proxy asks for its session credential (60 – 86400; default the bus's 24 h). |
 | `BUS_SESSION_RENEW_LEAD_SECS` | How long before expiry the proxy renews it (default: half-way). |
 | `BUS_DIGEST_HOURS` | How far back the session-start summary looks (default 8). |
-| `BUS_WATCH` | `off`, `0`, `false` or `no` (any case) stops the background watcher (`watch.sh`) for the window or project where it is set, and the window then stops announcing `claude-watcher` (`attention.wake: unknown`); any other value, or none, leaves it on. |
+| `BUS_WATCH` | Values `off`, `0`, `false` and `no` (any case) stop the background watcher (`watch.sh`) for this window or project. The window stops announcing `claude-watcher` (`attention.wake: unknown`). Lowercase `socket` enables experimental same-session Claude socket delivery on Unix. Other values and the default use `asyncRewake`. |
 | `BUS_WATCH_SECS` | How long the background watcher waits on the bus for an idle window before giving up quietly (60-86400, default 14000; keep it under the hook's 4 h timeout). |
 | `BUS_RESUME_WAIT_SECS` | How long SessionStart waits for a resumed conversation's new proxy to resume its session before reporting the credential gone: whole seconds, 0 to 10, default 6 (anything else falls back to 6). |
 | `BUS_ADMIN_URL`, `BUS_ADMIN_TOKEN` | Together, replace the `admin login` file (CI). |

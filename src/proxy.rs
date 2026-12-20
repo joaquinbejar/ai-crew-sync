@@ -2541,7 +2541,7 @@ impl Proxy {
                         .unwrap_or("(none)"),
                 ));
                 lines.push(
-                    "- Nothing is pushed into an idle turn: call read_messages or wait_for_updates \
+                    "- Check attention.wake in list_sessions. Call read_messages or wait_for_updates \
                      to receive what teammates sent."
                         .to_owned(),
                 );

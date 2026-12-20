@@ -19,7 +19,11 @@
 pub mod admin;
 pub mod admin_api;
 pub mod admin_cli;
+#[cfg(unix)]
+pub mod agy_wake;
 pub mod auth;
+#[cfg(unix)]
+mod claude_socket;
 pub mod client;
 // The Codex app-server is reached over a Unix socket only.
 #[cfg(unix)]

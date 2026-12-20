@@ -54,6 +54,8 @@ pub struct WhoAmI {
     pub default_channel: Option<String>,
     /// Number of unread direct messages waiting for you.
     pub unread_direct_messages: i64,
+    /// Highest unread ID in the same window and snapshot, or zero when empty.
+    pub newest_unread_direct_id: i64,
     /// Tasks currently claimed by you and not yet completed.
     pub open_claimed_tasks: i64,
 }
@@ -181,7 +183,7 @@ pub struct SessionAttention {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub last_inbox_read_at: Option<String>,
     /// How this window can be woken while idle, as the mechanism announced
-    /// it (`claude-watcher`, `codex-adapter`), or `unknown`. Descriptive
+    /// it (`claude-watcher`, `codex-adapter`, `agy-stream`), or `unknown`. Descriptive
     /// only: it is not proof that a wake will succeed.
     pub wake: String,
     /// When the wake announcement lapses unless renewed.
@@ -809,6 +811,9 @@ pub struct InboxBatch {
     pub note: Option<String>,
 }
 
+/// Highest pending sequence in each visible conversation of this window.
+pub type PendingHeads = std::collections::BTreeMap<String, i64>;
+
 /// What one window's inbox holds. The two sides are reported separately on
 /// purpose: they answer different questions, and averaging them would hide
 /// exactly the case worth seeing.
@@ -818,6 +823,12 @@ pub struct InboxState {
     /// Messages addressed to this window that it has never confirmed
     /// holding. The authoritative number.
     pub undelivered: i64,
+    /// Opaque hint for detecting a different pending set of the same size.
+    /// Compare only for equality within this window. Never a receipt or cursor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_fingerprint: Option<String>,
+    /// Compare only within the same conversation. Empty after all deliveries.
+    pub pending_heads: PendingHeads,
     /// References handed to a process that has not confirmed them. A
     /// non-zero number here after a crash is expected: they are offered
     /// again.

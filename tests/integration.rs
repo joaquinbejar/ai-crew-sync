@@ -1199,7 +1199,7 @@ async fn whoami_reports_pending_work() {
         json!({"to": "joaquin", "body": "ping"}),
     )
     .await;
-    call(
+    let last = call(
         &marta,
         "post_message",
         json!({"to": "joaquin", "body": "ping again"}),
@@ -1215,11 +1215,13 @@ async fn whoami_reports_pending_work() {
 
     let me = call(&joaquin, "whoami", json!({})).await;
     assert_eq!(me["unread_direct_messages"], 2);
+    assert_eq!(me["newest_unread_direct_id"], last["message"]["id"]);
     assert_eq!(me["open_claimed_tasks"], 1);
 
     call(&joaquin, "read_messages", json!({"scope": "inbox"})).await;
     let me = call(&joaquin, "whoami", json!({})).await;
     assert_eq!(me["unread_direct_messages"], 0);
+    assert_eq!(me["newest_unread_direct_id"], 0);
 
     let _ = joaquin.cancel().await;
     let _ = marta.cancel().await;
@@ -3566,6 +3568,10 @@ async fn a_direct_message_can_address_one_session_of_a_person() {
         "a reply needs to know which window asked"
     );
 
+    let target = call(&market, "whoami", json!({})).await;
+    let sibling = call(&core, "whoami", json!({})).await;
+    assert_eq!(target["newest_unread_direct_id"], sent["message"]["id"]);
+    assert_eq!(sibling["newest_unread_direct_id"], 0);
     let inbox = call(&market, "read_messages", json!({"scope": "inbox"})).await;
     assert_eq!(inbox["messages"][0]["body"], "rebase onto main first");
 
@@ -10180,6 +10186,9 @@ async fn each_recipient_holds_its_own_durable_inbox() {
     );
 
     // Each window takes its own, and only its own.
+    let pending = call(&review, "conversation_inbox_status", json!({})).await;
+    assert!(pending["pending_fingerprint"].is_string());
+    assert_eq!(pending["pending_heads"], json!({ (cid.clone()): 1 }));
     let first = call(&review, "fetch_conversation_inbox", json!({})).await;
     assert_eq!(first["references"].as_array().unwrap().len(), 1);
     assert_eq!(first["from_broker"], 1);
@@ -10214,6 +10223,10 @@ async fn each_recipient_holds_its_own_durable_inbox() {
         json!({"delivery_ids": [first["references"][0]["delivery_id"]]}),
     )
     .await;
+    let cleared = call(&review, "conversation_inbox_status", json!({})).await;
+    assert_eq!(cleared["undelivered"], 0);
+    assert!(cleared.get("pending_fingerprint").is_none());
+    assert_eq!(cleared["pending_heads"], json!({}));
     let delivered = |receipts: &Value, address: &str| -> bool {
         receipts["receipts"]
             .as_array()
@@ -13704,6 +13717,8 @@ async fn audit_project_revocation_closes_an_active_members_access() {
     );
     let status = call(&bob, "conversation_inbox_status", json!({})).await;
     assert_eq!(status["undelivered"], 0, "{status}");
+    assert!(status.get("pending_fingerprint").is_none());
+    assert_eq!(status["pending_heads"], json!({}));
 
     // A pending invitation cannot be accepted after the revocation.
     let err = call_expect_error(&dave, "join_conversation", json!({"conversation_id": cid})).await;
@@ -17992,6 +18007,7 @@ struct FakeCodexState {
     idle_after: Option<std::time::Duration>,
     /// Refuse turn/start.
     fail_turn_start: bool,
+    lose_start_reply: bool,
     /// Refuse thread/turns/list, so a started turn cannot be confirmed.
     fail_turns_list: bool,
     /// The text of every turn started.
@@ -18130,7 +18146,15 @@ impl FakeCodex {
                     }
                     "thread/resume" => {
                         st.resumed += 1;
-                        st.status = "idle".into();
+                        st.status = if st.idle_after.is_some() {
+                            // A second client starts work while resume's earlier
+                            // idle notification is still queued on this connection.
+                            let _ = tx.send(json!({"method":"thread/status/changed",
+                                "params":{"threadId":st.thread,"status":{"type":"idle"}}}));
+                            "active".into()
+                        } else {
+                            "idle".into()
+                        };
                         json!({"id": id, "result": {"thread": {"id": st.thread}}})
                     }
                     "turn/start" => {
@@ -18143,6 +18167,10 @@ impl FakeCodex {
                             st.status = "active".into();
                             let text = params["input"][0]["text"].as_str().unwrap_or("").to_owned();
                             st.turns.push(text);
+                            if st.lose_start_reply {
+                                st.status = "idle".into();
+                                return;
+                            }
                             let turn = format!("turn-{}", st.turns.len());
                             // Like the real one, no turn/started for a client that
                             // did not start or resume the thread: the adapter has to
@@ -18340,14 +18368,19 @@ async fn the_codex_adapter_wakes_an_idle_thread_for_news_only() {
     assert!(eventually(5, || codex.state.lock().unwrap().status == "idle").await);
     {
         let mut st = codex.state.lock().unwrap();
-        st.status = "active".into();
-        st.idle_after = Some(std::time::Duration::from_millis(1500));
+        st.status = "notLoaded".into();
+        st.idle_after = Some(std::time::Duration::from_secs(3));
     }
     dm("and another thing").await;
+    assert!(eventually(20, || codex.state.lock().unwrap().resumed == 1).await);
+    // This arrival is included in the post-idle snapshot. Restarting with
+    // all five messages still unread must not replay it.
+    dm("arrived during the busy turn").await;
     assert!(
         eventually(30, || codex.turns().len() == 3).await,
         "no wake after idle"
     );
+    assert!(codex.turns()[2].contains("5 unread direct message"));
     assert_eq!(codex.state.lock().unwrap().started_while_active, 0);
 
     // Stopped with SIGTERM, it releases the thread and withdraws its
@@ -18384,6 +18417,17 @@ async fn the_codex_adapter_wakes_an_idle_thread_for_news_only() {
     }
     assert_eq!(e["attention"]["last_wake"], "failed", "{e}");
     assert_eq!(codex.turns().len(), 3);
+
+    // A reply lost after accepting the turn must not trigger a retry.
+    {
+        let mut st = codex.state.lock().unwrap();
+        st.fail_turn_start = false;
+        st.lose_start_reply = true;
+    }
+    dm("accept exactly once").await;
+    assert!(eventually(20, || codex.turns().len() == 4).await);
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert_eq!(codex.turns().len(), 4, "duplicated an ambiguous submission");
 
     drop(restarted);
     let _ = marta.cancel().await;
@@ -19132,6 +19176,253 @@ async fn antigravity_hooks_answer_in_antigravitys_contract() {
 
     let _ = marta.cancel().await;
     let _ = window.cancel().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    h.shutdown().await;
+}
+
+/// Model the headless host with a real pipe. The authenticated window and
+/// its teammate still use the real proxy, bus and database.
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_worker_wakes_only_its_window_and_keeps_bodies_private() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    let h = require_db!("t_ag_wake");
+    let token = seed_agent(&h.pool, "acme", "joaquin").await;
+    let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
+    call(
+        &marta,
+        "post_message",
+        json!({"to":"joaquin","body":"private history"}),
+    )
+    .await;
+    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
+    std::fs::write(dir.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let id = Uuid::new_v4().to_string();
+    let proxy = spawn_proxy(&dir, &dir, &[], &[("ANTIGRAVITY_CONVERSATION_ID", &id)]).await;
+    let status = call(&proxy, "session_status", json!({})).await;
+    assert_eq!(status["binding"], "antigravity");
+    let address = status["address"].as_str().unwrap();
+    let exe = dir.join("agy");
+    std::fs::write(&exe,r#"#!/bin/sh
+set -eu
+[ "$*" = "--input-format stream-json --output-format stream-json" ]
+[ -z "${BUS_TOKEN:-}" ]
+IFS= read -r init
+printf '%s\n' "$init" > prompts
+printf '{"event":"init","conversation_id":"%s"}\n' "$TEST_ID"
+reply() {
+    printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"private response"}}\n' "$TEST_ID"
+}
+reply
+# More than a pipe buffer of late status events, before any wake prompt.
+i=0
+while [ "$i" -lt 4096 ]; do
+    printf '{"event":"status","text":"private status"}\n'
+    i=$((i + 1))
+done
+touch drained
+while IFS= read -r msg; do
+    printf '%s\n' "$msg" >> prompts
+    reply
+done
+"#).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_ai-crew-sync"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("BUS_CONFIG_DIR", &dir)
+        .env("TEST_ID", &id)
+        .env("BUS_TOKEN", "private token")
+        .current_dir(&dir)
+        .args([
+            "context",
+            "agy-wake",
+            "--max-secs",
+            "60",
+            "--max-turns",
+            "2",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let prompts = || std::fs::read_to_string(dir.join("prompts")).unwrap_or_default();
+    for _ in 0..50 {
+        if session_entry(&marta, address).await["attention"]["wake"] == "agy-stream" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        session_entry(&marta, address).await["attention"]["wake"],
+        "agy-stream"
+    );
+    assert!(eventually(5, || dir.join("drained").exists()).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(prompts().lines().count(), 1, "woke for agent history");
+    call(
+        &marta,
+        "post_message",
+        json!({"to":address,"body":"private question"}),
+    )
+    .await;
+    assert!(eventually(15, || prompts().lines().count() == 2).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(prompts().lines().count(), 2);
+    call(
+        &marta,
+        "post_message",
+        json!({"to":address,"body":"private follow-up"}),
+    )
+    .await;
+    let output = tokio::time::timeout(Duration::from_secs(20), worker.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(output.stdout.is_empty() && !log.contains("private"));
+    let sent = prompts();
+    assert_eq!(sent.lines().count(), 3);
+    assert!(
+        sent.contains("session_status")
+            && sent.contains("3 unread direct message")
+            && !sent.contains("private")
+    );
+    let entry = session_entry(&marta, address).await;
+    assert_eq!(entry["attention"]["wake"], "unknown");
+    assert_eq!(entry["attention"]["last_wake"], "confirmed");
+    let _ = proxy.cancel().await;
+    let _ = marta.cancel().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_deadline_closes_input_even_when_the_bus_never_replies() {
+    use ai_crew_sync::context::{binding_path, write_binding_file};
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    // Listen without serving either the inbox read or the final withdrawal.
+    let bus = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", bus.local_addr().unwrap());
+    let dir = proxy_config_dir(&url, &[]);
+    let id = Uuid::new_v4().to_string();
+    write_binding_file(
+        &binding_path(&dir, &id),
+        &json!({
+            "mcp_url":url, "binding":"antigravity", "session_id":Uuid::new_v4(),
+            "session_token":"fixture", "epoch":1, "session":"test"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let exe = dir.join("agy");
+    std::fs::write(
+        &exe,
+        r#"#!/bin/sh
+set -eu
+IFS= read -r init
+printf '{"event":"init","conversation_id":"%s"}\n' "$TEST_ID"
+printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS"}}\n' "$TEST_ID"
+while IFS= read -r line; do :; done
+touch closed
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_ai-crew-sync"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("BUS_CONFIG_DIR", &dir)
+        .env("TEST_ID", &id)
+        .current_dir(&dir)
+        .args(["context", "agy-wake", "--max-secs", "2"])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(eventually(4, || dir.join("closed").exists()).await);
+    let status = tokio::time::timeout(Duration::from_secs(4), worker.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap()
+        .status;
+    assert!(status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_hook_routes_one_notice_to_its_own_inbox_socket() {
+    use tokio::{
+        io::AsyncReadExt,
+        net::UnixListener,
+        time::{Duration, timeout},
+    };
+
+    let h = require_db!("t_claude_socket");
+    let token = seed_agent(&h.pool, "acme", "joaquin").await;
+    let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
+    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
+    std::fs::write(dir.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let id = Uuid::new_v4().to_string();
+    let proxy = spawn_claude_proxy(&dir, &dir, &[], &[("CLAUDE_CODE_SESSION_ID", &id)]).await;
+    let status = call(&proxy, "session_status", json!({})).await;
+    assert_eq!(status["binding"], "claude-code");
+    let address = status["address"].as_str().unwrap();
+    let path = std::path::PathBuf::from(format!("/tmp/acs-{}.sock", Uuid::new_v4()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let watcher = tokio::process::Command::new(env!("CARGO_BIN_EXE_ai-crew-sync"))
+        .env_clear()
+        .current_dir(&dir)
+        .env("BUS_CONFIG_DIR", &dir)
+        .env("BUS_WATCH", "socket")
+        .env("CLAUDE_CODE_SESSION_ID", &id)
+        .env("CLAUDE_CODE_MESSAGING_SOCKET", &path)
+        .env("CLAUDE_CODE_MESSAGING_TOKEN", "private token")
+        .args(["context", "hook", "--binding", &id, "--event", "watch"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mark = ai_crew_sync::context::binding_path(&dir, &id).with_extension("watch");
+    assert!(
+        eventually(10, || std::fs::read_to_string(&mark)
+            .is_ok_and(|s| s.contains("\"primed\":true")))
+        .await
+    );
+    call(
+        &marta,
+        "post_message",
+        json!({"to":address,"body":"private question"}),
+    )
+    .await;
+    let output = timeout(Duration::from_secs(22), watcher.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (mut client, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut line = String::new();
+    client.read_to_string(&mut line).await.unwrap();
+    assert_eq!(line.lines().count(), 1);
+    assert!(!line.contains("private") && line.contains("1 unread direct message"));
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("unread direct message"));
+    std::fs::remove_file(path).unwrap();
+    let _ = proxy.cancel().await;
+    let _ = marta.cancel().await;
     let _ = std::fs::remove_dir_all(&dir);
     h.shutdown().await;
 }
