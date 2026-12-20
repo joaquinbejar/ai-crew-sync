@@ -365,7 +365,8 @@ jobs:
             | xargs -0 gh release upload "$GITHUB_REF_NAME" --clobber --repo "$GITHUB_REPOSITORY"
 
   # Bumps the formula in joaquinbejar/homebrew-tap to this release. Needs a
-  # HOMEBREW_TAP_TOKEN secret with contents:write on that repo; without it the
+  # HOMEBREW_TAP_TOKEN secret with contents:write and pull-requests:write on
+  # that repo; without it the
   # job says so and skips rather than failing the release.
   homebrew:
     name: update the homebrew tap
@@ -428,7 +429,20 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git commit -am "ai-crew-sync $version" && git push
+          # The tap's main is protected (changes must arrive through a pull
+          # request), so the bump goes on a branch and is merged as a PR.
+          branch="ai-crew-sync-$version"
+          git checkout -b "$branch"
+          git commit -am "ai-crew-sync $version"
+          git push --force origin "$branch"
+          repo="${GITHUB_REPOSITORY_OWNER}/homebrew-tap"
+          url=$(gh pr list -R "$repo" --head "$branch" --json url -q '.[0].url')
+          if [ -z "$url" ]; then
+            url=$(gh pr create -R "$repo" -H "$branch" -B main \
+              -t "ai-crew-sync $version" \
+              -b "Bump the formula to ${TAG}; checksums taken from the release assets.")
+          fi
+          gh pr merge "$url" -R "$repo" --squash --delete-branch
 
   docker:
     name: publish multi-arch image
