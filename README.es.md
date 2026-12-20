@@ -624,6 +624,9 @@ en `list_sessions`. Por defecto admite diez avisos durante cuatro horas. Las
 terminales abiertas manualmente siguen siendo independientes. La [guía de
 activación](docs/adapters/session-wake.md) explica los permisos, los límites,
 el socket experimental de Claude y la recuperación en Codex.
+El patrón de la comunidad anterior, que despierta una conversación sin este
+worker, está documentado con sus límites en
+[docs/adapters/antigravity-wake.md](docs/adapters/antigravity-wake.md) (en inglés).
 
 **Valores del proyecto con una instalación global.** Un plugin instalado con
 `agy plugin install` arranca el proxy en el directorio del plugin, no en tu

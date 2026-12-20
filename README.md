@@ -601,6 +601,9 @@ to that address. The defaults are
 ten wake prompts and four hours. Manually opened terminals stay independent.
 See [session wakeups](docs/adapters/session-wake.md) for permissions, limits,
 the experimental Claude socket and Codex recovery.
+The older community pattern that wakes a conversation without this
+worker is documented with its limits in
+[docs/adapters/antigravity-wake.md](docs/adapters/antigravity-wake.md).
 
 **Project defaults with a global install.** A plugin installed with
 `agy plugin install` starts the proxy in the plugin's directory, not in your
