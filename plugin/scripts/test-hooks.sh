@@ -817,13 +817,23 @@ FAKE
 chmod +x "$WORK/watchbin/ai-crew-sync"
 export WATCH_LOG="$WORK/watch.log"
 : > "$WATCH_LOG"
-printf '{"session_id":"w-on"}' | PATH="$WORK/watchbin:$PATH" sh "$ROOT/watch.sh" >/dev/null 2>&1
+printf '{"session_id":"w-on"}' | env -u BUS_WATCH PATH="$WORK/watchbin:$PATH" sh "$ROOT/watch.sh" >/dev/null 2>&1
 [ -s "$WATCH_LOG" ] && ok "the watcher starts when BUS_WATCH is unset" \
     || bad "watcher starts" "watch.sh did not run ai-crew-sync"
 : > "$WATCH_LOG"
 printf '{"session_id":"w-off"}' | BUS_WATCH=off PATH="$WORK/watchbin:$PATH" sh "$ROOT/watch.sh" >/dev/null 2>&1; rc=$?
 { [ "$rc" -eq 0 ] && [ ! -s "$WATCH_LOG" ]; } && ok "BUS_WATCH=off starts no watcher and exits 0" \
     || bad "BUS_WATCH=off" "rc=$rc, started: $(cat "$WATCH_LOG")"
+for v in OFF Off 0 false No; do
+    : > "$WATCH_LOG"
+    printf '{"session_id":"w-off"}' | BUS_WATCH="$v" PATH="$WORK/watchbin:$PATH" sh "$ROOT/watch.sh" >/dev/null 2>&1; rc=$?
+    { [ "$rc" -eq 0 ] && [ ! -s "$WATCH_LOG" ]; } && ok "BUS_WATCH=$v starts no watcher" \
+        || bad "BUS_WATCH=$v" "rc=$rc, started: $(cat "$WATCH_LOG")"
+done
+: > "$WATCH_LOG"
+printf '{"session_id":"w-junk"}' | BUS_WATCH=maybe PATH="$WORK/watchbin:$PATH" sh "$ROOT/watch.sh" >/dev/null 2>&1
+[ -s "$WATCH_LOG" ] && ok "an unrecognised BUS_WATCH value leaves the watcher on" \
+    || bad "BUS_WATCH=maybe" "watch.sh did not run ai-crew-sync"
 
 [ "$FAIL" -eq 0 ] && echo "plugin hooks: clean" || echo "plugin hooks: FAILURES"
 exit "$FAIL"
