@@ -16,7 +16,7 @@
 set -u
 # BUS_WATCH=off: this window (or project) has its own reader of the bus, so
 # the wake-up would only repeat it. Checked first, before anything is started.
-[ "${BUS_WATCH:-}" = "off" ] && exit 0
+case "$(printf %s "${BUS_WATCH:-}" | tr A-Z a-z)" in off|0|false|no) exit 0 ;; esac
 command -v ai-crew-sync >/dev/null 2>&1 || exit 0
 . "$(cd "$(dirname "$0")" && pwd)/python.sh"
 [ -n "$PY" ] || exit 0
