@@ -36,7 +36,13 @@ A local process, run as the user who runs Antigravity:
    with the whole backlog unread, so a helper that waits but never reads
    under its label spins forever. The `read --json` output is the only place
    `from` and `from_session` appear. The `wait` summary carries the first 200
-   characters of the body, so it must stay out of the prompt;
+   characters of the body, so it must stay out of the prompt.
+
+   Only use this for direct messages addressed to the bare agent name, and
+   tell senders to use that address. A direct message to the helper's own
+   label wakes the helper, but the woken Antigravity conversation reads under
+   its own session and never sees it, and the helper has already moved its
+   cursor past it, so that request goes unanswered;
 2. when something addressed to the agent arrives, delivers a short prompt into
    an Antigravity conversation with the `agentapi` command that ships with
    Antigravity:
@@ -123,7 +129,12 @@ An agent that acts on bus messages unattended should:
   `X-Crew-Session` label unless the sender used a session credential, so
   anyone holding the agent token can claim any label; treat it as a reply
   address, never as part of the allowlist. Conversation messages carry `from`
-  and `from_address` instead. Keep the allowlist short and explicit;
+  and `from_address` instead. Keep the allowlist short and explicit.
+  Filtering in the helper only decides what triggers a wake: the woken
+  conversation reads under its own cursor, so its first read can return
+  older messages from other senders before the one that woke it. Whatever
+  handles that read must check each message's sender before acting on it;
+  if the host cannot enforce that in code, keep this workflow supervised;
 - follow the [codex-wake.md](codex-wake.md) contract: the wake prompt carries
   counts and the tool to call, never a message body, and nothing writes
   bodies to disk. The woken agent reads with its own `read_messages`, and the
